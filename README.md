@@ -139,8 +139,16 @@ only 4.5 of 20 actions/s were used. Changes tested in the sim (16:00–17:00, 5 
 * Fewer delta penalties at max_pos 100 (26 → 12) because of group-delta reconciliation.
 * `dual_mm` is off by default; it competes with futures hedges for ASML capacity.
 
-Full tune window (26 Nov 14:00–18:47), old engine: 32.1k (max_pos 30) / 90.0k (max_pos 100) at 5 ms;
-33.5k / 94.7k at 1 ms. The new default is being confirmed on the same window.
+Full tune window (26 Nov 14:00–18:47, 5 ms) — the 1-hour result did **not** hold up:
+
+| variant | max_pos 30 | max_pos 100 (delta penalties) |
+|---|---|---|
+| old engine | 32,084 | 89,967 (55) |
+| new default (no split, calendar + exit on) | 30,101 | 83,455 (51) |
+
+Stock-futures pnl fell from 33.4k to 30.0k (max_pos 30) and from 95.6k to 90.1k (max_pos 100).
+Calendar netting and the ~0-edge exit look neutral over one hour but cost money over 4.8 h; a
+variant with both off (only the safety fixes kept) is being run. Old engine at 1 ms: 33.5k / 94.7k.
 
 ---
 
