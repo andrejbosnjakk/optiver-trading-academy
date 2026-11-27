@@ -1,0 +1,26 @@
+# market data (hundreds of MB; regenerate with optisim.convert_dump, see README)
+lean/
+dump/
+fut/
+combined/
+optibook_dump/
+*.tar.gz
+fut.part_*
+
+# backtest output
+runs/
+
+# course material (Optiver's, not ours)
+your_optiver_workspace/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# live logs downloaded from the cloud
+logs/
+
+# live logs / deploy bundles
+logs*/
+deploy*/

@@ -1,0 +1,175 @@
+# Optiver x TU Delft Trading Academy — optisim
+
+A local, order-by-order backtester for the Optibook exchange, the strategies we built on it, and the
+live tooling (guard, runner, flatten) that runs the same strategy code unchanged in the course cloud.
+
+This README is the living record of **why** things are built the way they are. It is updated with
+every change that alters behaviour or produces new results.
+
+```
+optisim/
+  sim_exchange.py      SimExchange: same interface as optibook.synchronous_client.Exchange
+  book.py              historical limit order book rebuilt from the feed
+  data.py              parquet loading (dictionary-encoded), datasets, tick conversion
+  instruments.py       instrument definitions (instruments.json, else derived from names)
+  backtest.py          run_backtest + CLI, parquet logs under runs/<run_name>/
+  convert_dump.py      optibook_dump -> dump/, and dump + fut -> combined/
+  strategies/          do_nothing, ioc_roundtrip, rest_best_bid, dual_arb, dual_mm, fv_engine
+  live/                live_runner, guard, flatten, dump_instruments, pull_data
+  analysis/            dual_crossings, dual_arb_sweep, busy_sweep, fv_sweep
+  tests/               rebuild, queue position, limits, live path (fake optibook)
+```
+
+Usage details: [optisim/README.md](optisim/README.md). Market data, run output, live logs and the
+course workspace are **not** in git (see `.gitignore`).
+
+---
+
+## 1. The simulator
+
+### 1.1 Rebuilding the book
+The historical feed has one row per order event. Only **limit** rows can rest; IOC rows never enter
+the book. Prices are kept as integer ticks to avoid float drift. Each side keeps a sorted list of
+price keys (`-tick` for bids, `+tick` for asks) so on both sides "smaller key = better price" and the
+best level is index 0.
+
+Validation: the rebuilt book matches the recorded snapshots exactly — lean 18,927/18,927, dump
+557,439/557,439 sampled snapshots over all 31 instruments. Where datasets overlap (lean vs dump,
+fut vs dump) they are identical event for event.
+
+### 1.2 Our orders in a historical market
+We cannot change history, so our impact is modelled explicitly:
+
+* **Consumed counters.** When our IOC takes liquidity from a historical order, that order gets a
+  `consumed` count; its effective volume is `remaining - consumed`. Nobody else can trade that
+  liquidity again, so we never get filled twice on the same lots.
+* **Latency (blocking model).** Every action replays history up to `now + latency` before it takes
+  effect, so we act on a book that has moved on — the main source of missed arbs.
+* **Queue position.** When our limit order joins a level, we record the ids of the historical orders
+  already resting there. Volume ahead of us = their current effective remaining. They leave the
+  queue by cancels or trades; new historical orders join behind us.
+* **Passive fills.** A historical aggressive trade of volume V at our price fills us by
+  `max(0, V - better-priced volume - volume ahead - our own higher-priority volume)`, capped at our
+  remaining. Conservative: we only get what would provably have reached us.
+
+### 1.3 Exchange rules
+Reproduced because breaking them disconnects us (all orders deleted):
+worst-case position ±100 per instrument (position + all open orders on that side), 200 lots of open
+orders, 25 actions per rolling second. **Delta penalty**: |delta| ≥ 100 in an instrument group for
+10 s → 10% of the position closed at mid ±2%. Delta per lot: stock/dual 1, futures `e^{rτ}`,
+ETF 0.25, options Black–Scholes delta at vol 0.3; r = 0.03.
+
+PnL is reported both at mid and at last traded price; mid is the honest one for inventory.
+
+---
+
+## 2. The opportunities and the theory behind each
+
+| Module | Fair value | Hedge |
+|---|---|---|
+| `dual_arb` | X_DUAL and X are the same asset → their prices should match | X, 1:1 |
+| `dual_mm` | quote X_DUAL around mid(X), skewed by position, never crossing fair | X, 1:1 |
+| `stock_futures` | F = S·e^{rτ} (no dividends, r = 0.03) | X / X_DUAL, ratio e^{rτ}; or an opposite-held other expiry |
+| `etf_futures` | ETF = 2.5 + 0.25·X, X = F·e^{-rτ} | index futures (ratio 0.25·e^{-rτ}) or the stocks |
+| `index_basket` | OB5X future = e^{rτ}·Σwᵢ·Sᵢ/1000 | the five constituents |
+| `pcp` | C − P = S − K·e^{-rτ} | put 1:1 (opposite side) and the underlying |
+| `small_mm` | unhedged quotes in MU/PLTR/RDDT/SNDK/UBER | none |
+
+OB5X weights are **estimated** by regression (AAPL 119.27, ASML 933.31, NVDA 912.14, SAP 170.06,
+TSLA 2171.23) until `live/dump_instruments.py` fetches the real ones from the exchange.
+
+### Why duals first
+The dual crossing analysis: each direction is crossed ~31–35% of the time with a median edge of 0.08.
+In busy hours (26 Nov 14:00–18:46) crossings last only 11–29 ms, so latency decides who wins.
+Unhedged dual_arb over 26 h: 64.7k at 1 ms, 57.9k at 5 ms, 42–49k at 20 ms, 36–46k at 50 ms; the
+share of one-legged misses grows from 2.5% to 29% with latency. Hedged dual_arb on the busy hours:
+17.2k at 5 ms, 11.1k at 20 ms, zero delta penalties.
+
+### Market making in the dual and the fair guard
+Skew moves both quotes by `skew · position` to lean inventory back to zero, but **a quote may never
+cross fair** (ask ≥ fair + margin, bid ≤ fair − margin): otherwise a large position makes us pay
+edge to unwind. Best on busy hours: min_edge 0.08, skew 0.001–0.003, size 20 → ~15.1k at 5 ms.
+
+---
+
+## 3. FV engine: modules report, one allocator decides
+
+All modules share one position limit, one action budget and the same hedge instruments (ASML is a
+hedge for duals, futures, the index basket and options). Letting each strategy size itself
+independently double-books that capacity. So modules only report `Opp` objects (instrument, side,
+price, size, edge per lot, hedge plans), and one allocator, every tick:
+
+1. turns new fills into **owed hedges** (fractional ratios accumulate, go out as whole lots);
+2. sends owed hedges first (IOC at best ± `hedge_slack`), never past the position limit;
+3. ranks takes by edge; requires `edge > min_edge·(1 + unwind·p/max_pos)` where p is the position in
+   the trade's direction — adding to a position needs more edge, reducing needs less;
+4. sizes by the **worst case** (position + owed hedges that add risk + open orders) on the instrument
+   and every hedge leg, with fresh positions after every trade, so the best edges get capacity first;
+5. spends the remaining action budget (20/s, below the exchange's 25) on quotes.
+
+**Worst case for owed hedges.** An owed hedge counts only when it adds to the risk on that side. An
+unsent hedge in the opposite direction is not room — counting it as room caused limit breaches.
+
+### Delta groups (27 Nov)
+ASML, ASML_DUAL and the three ASML futures form one delta group: delta = X + X_DUAL + Σ e^{rτ}·F.
+The engine tracks our own group delta (other modules' hedges in the same stocks are excluded) and if
+a residual ≥ 1 lot lasts longer than `hedge_wait_ms` (refused or missed hedge, partial fill) it is
+owed on the stock leg with most room. The guard's kill switch closes this **group** delta — it used
+to close only X + X_DUAL, which undid the futures hedge on a kill.
+
+### Futures changes after the first live run (27 Nov)
+Live (8.6 min, +5.8k): stock futures earned ~85%; ASML capacity was the binding constraint while
+only 4.5 of 20 actions/s were used. Changes tested in the sim (16:00–17:00, 5 ms):
+
+| variant | max_pos 30 | max_pos 100 (delta penalties) |
+|---|---|---|
+| old engine | 9,951 | 23,538 (26) |
+| split hedge over X/X_DUAL by capacity | 9,386 | 21,923 (9) |
+| same, no zero-edge exit | 9,311 | 22,173 (12) |
+| same, no calendar netting | 9,306 | 22,070 (10) |
+| **price-ordered legs, no split (default)** | **9,985** | **23,206 (12)** |
+
+* **Routing hedges by capacity loses money**: X_DUAL is wider, so hedging there costs more than the
+  extra capacity earns (~7k over the 4.8 h tune window at max_pos 30). Default: hedge at the better
+  price, the other leg only if the first is full (`split=False`).
+* **Calendar netting** (hedge with another expiry we hold the opposite way, when it's at or better
+  than fair) is roughly neutral; kept on because it frees stock capacity.
+* **Exit at ~0 edge** (`exit_edge=0.0`, capped at the current position so it never flips) is
+  roughly neutral; kept on.
+* Fewer delta penalties at max_pos 100 (26 → 12) because of group-delta reconciliation.
+* `dual_mm` is off by default; it competes with futures hedges for ASML capacity.
+
+Full tune window (26 Nov 14:00–18:47), old engine: 32.1k (max_pos 30) / 90.0k (max_pos 100) at 5 ms;
+33.5k / 94.7k at 1 ms. The new default is being confirmed on the same window.
+
+---
+
+## 4. Live
+
+`live/live_runner.py` wraps any strategy in `Guard`:
+* loop without sleep; local rate limit 20 actions/s;
+* refuses any order whose worst case passes `max_pos` (run the engine's `position_limit` below the
+  guard's `max_pos`, e.g. 80 vs 100, so hedges always have room);
+* kill switch: pnl `max_loss` below its peak, or 2 disconnects → cancel all, close group deltas, stop;
+* CSV logs of every action (with round-trip `call_ms`), fill, pnl snapshot and event.
+
+`live/flatten.py` cancels everything and closes all positions.
+
+```
+python -u live_runner.py fv_engine:FVEngine --param position_limit=80 --max-pos 100 --max-loss 500 --log-dir logs3
+```
+
+With ~190 futures lots on, pnl at mid can swing several hundred in seconds; a 500 `max_loss` may kill
+a healthy run. Pick it consciously.
+
+---
+
+## 5. Data and windows
+* `lean/` 4 instruments; `dump/` all 31 (25 Nov 16:08 – 26 Nov 18:46); `fut/` 26 Nov 14:00 – 27 Nov
+  08:30 without the book before 14:00; `combined/` = dump + fut tail (use past 18:46).
+* Tuning window 26 Nov 14:00–18:47; test window 26 Nov 18:47 – 27 Nov 08:30, no retuning.
+
+## 6. Next
+Bot-pair fair values per instrument (vs BBO mid, 1 s / 5 s markouts), implied vol from bot mids,
+passive futures market making with requotes on the underlying's fair, event-driven callbacks, and the
+full per-module tune/test report at 1 and 5 ms.

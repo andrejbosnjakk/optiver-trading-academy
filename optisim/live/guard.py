@@ -1,0 +1,339 @@
+"""Safety wrapper around any strategy: rate limit, worst-case position cap, kill switch, CSV logs.
+
+    guard = Guard(DualMM(position_limit=30), max_pos=30, max_loss=500, log_dir="logs")
+    guard.on_tick(exchange)   # call this instead of strategy.on_tick, live or in the sim
+
+The strategy receives a SafeExchange: the normal Exchange API, except that order actions are
+refused locally (success=False, nothing sent) when they would
+  - exceed max_actions_per_s order actions in the last second (all instruments together), or
+  - push the worst case (position + all open orders on that side + new volume) past +-max_pos.
+A call that fails because we are disconnected is refused the same way instead of raising.
+
+Kill switch: when pnl (marked at mid) falls more than max_loss below its peak, when we have been
+disconnected max_disconnects times, when the strategy raises, or when duration_s has passed, the
+guard stops calling the strategy, cancels all orders, closes every group imbalance
+(X + X_DUAL + futures on X * exp(0.03 tau)) with IOCs in X or X_DUAL, and sets .stopped. Shutdown actions obey the same rate limit,
+so they may take a few loops; it gives up after shutdown_timeout_s.
+
+Logs (CSV, flushed on every line so they can be downloaded mid-run), in log_dir:
+  actions.csv  every order action incl. refusals, with the wall-clock duration of the call
+  fills.csv    every own trade (from get_trade_history, deduplicated by trade_id)
+  pnl.csv      pnl at mid and at last traded price, cash and positions, every pnl_every_s
+  events.csv   connects, disconnects, kill switch
+
+Standalone file (no optisim imports): copy it next to live_runner.py in the cloud.
+"""
+import csv
+import math
+import os
+import sys
+import time
+import traceback
+from collections import deque
+from datetime import datetime, timezone
+
+
+def _clock(exchange):
+    return exchange.sim_time_ns() if hasattr(exchange, "sim_time_ns") else time.time_ns()
+
+
+def _utc(ns):
+    return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+class Refused:
+    """Stands in for Insert/Amend/DeleteOrderResponse when the guard does not send an action."""
+
+    def __init__(self, reason):
+        self.success, self.order_id, self.error_reason = False, None, reason
+
+    def __repr__(self):
+        return f"Refused({self.error_reason!r})"
+
+
+class _Csv:
+    def __init__(self, path, header):
+        new = not os.path.exists(path)
+        self._f = open(path, "a", newline="", buffering=1)
+        self._w = csv.writer(self._f)
+        if new:
+            self._w.writerow(header)
+
+    def write(self, row):
+        self._w.writerow(row)
+        self._f.flush()
+
+    def close(self):
+        self._f.close()
+
+
+class SafeExchange:
+    """Delegates everything to the real (or sim) exchange; order actions are checked and logged."""
+
+    def __init__(self, exchange, guard):
+        self._ex = exchange
+        self._g = guard
+        self._sent = deque()
+
+    def __getattr__(self, name):   # getters, sim_time_ns, ... go straight through
+        return getattr(self._ex, name)
+
+    # ---- checks ----
+    def rate_available(self):
+        now = _clock(self._ex)
+        while self._sent and self._sent[0] <= now - 1_000_000_000:
+            self._sent.popleft()
+        return self._g.max_actions_per_s - len(self._sent)
+
+    def _worst_case_error(self, instrument_id, side, extra):
+        pos = self._ex.get_positions().get(instrument_id, 0)
+        open_vol = sum(o.volume for o in self._ex.get_outstanding_orders(instrument_id).values() if o.side == side)
+        worst = pos + open_vol + extra if side == "bid" else pos - open_vol - extra
+        if abs(worst) > self._g.max_pos:
+            return f"refused: worst case {worst} beyond max_pos {self._g.max_pos}"
+        return None
+
+    def _do(self, action, instrument_id, call, check=None, order_id=None, side=None, price=None,
+            volume=None, order_type=None):
+        err = None if self.rate_available() > 0 else "refused: local rate limit"
+        if err is None and check is not None:
+            err = check()
+        t0 = time.perf_counter()
+        sent_ns = _clock(self._ex)
+        if err is None:
+            self._sent.append(sent_ns)
+            try:
+                r = call()
+            except AssertionError as e:   # the client asserts when disconnected
+                r, err = None, f"failed: {e}"
+            if r is not None and not r.success:
+                err = r.error_reason
+            if r is not None and getattr(r, "order_id", None) is not None:
+                order_id = r.order_id
+            ok = err is None
+        else:
+            r, ok = None, False
+        self._g._log_action(sent_ns, action, instrument_id, order_id, side, price, volume, order_type, ok, err,
+                            (time.perf_counter() - t0) * 1e3)
+        self._g._check_connection(self._ex)
+        if r is None:
+            return Refused(err)
+        return r
+
+    # ---- order actions ----
+    def insert_order(self, instrument_id, *, price, volume, side, order_type="limit"):
+        return self._do("insert", instrument_id,
+                        lambda: self._ex.insert_order(instrument_id, price=price, volume=volume, side=side,
+                                                      order_type=order_type),
+                        check=lambda: self._worst_case_error(instrument_id, side, volume),
+                        side=side, price=price, volume=volume, order_type=order_type)
+
+    def amend_order(self, instrument_id, *, order_id, volume):
+        cur = self._ex.get_outstanding_orders(instrument_id).get(order_id)
+
+        def check():
+            if cur is not None and volume > cur.volume:
+                return self._worst_case_error(instrument_id, cur.side, volume - cur.volume)
+            return None
+
+        return self._do("amend", instrument_id,
+                        lambda: self._ex.amend_order(instrument_id, order_id=order_id, volume=volume),
+                        check=check, order_id=order_id, side=cur.side if cur else None,
+                        price=cur.price if cur else None, volume=volume)
+
+    def delete_order(self, instrument_id, *, order_id):
+        return self._do("delete", instrument_id,
+                        lambda: self._ex.delete_order(instrument_id, order_id=order_id), order_id=order_id)
+
+    def delete_orders(self, instrument_id):
+        class _Ok:
+            success, error_reason = True, None
+
+        def call():
+            self._ex.delete_orders(instrument_id)
+            return _Ok()
+
+        r = self._do("delete_orders", instrument_id, call)
+        return None if r.success else r
+
+
+class Guard:
+    def __init__(self, strategy, max_pos=30, max_loss=500.0, max_disconnects=2, max_actions_per_s=20,
+                 log_dir="logs", pnl_every_s=1.0, hedge_slack=0.02, duration_s=None, shutdown_timeout_s=10.0):
+        self.strategy = strategy
+        self.max_pos = max_pos
+        self.max_loss = max_loss
+        self.max_disconnects = max_disconnects
+        self.max_actions_per_s = max_actions_per_s
+        self.pnl_every_ns = int(pnl_every_s * 1e9)
+        self.slack = hedge_slack
+        self.duration_ns = int(duration_s * 1e9) if duration_s else None
+        self.shutdown_timeout_ns = int(shutdown_timeout_s * 1e9)
+
+        os.makedirs(log_dir, exist_ok=True)
+        self.log_dir = log_dir
+        self._actions = _Csv(os.path.join(log_dir, "actions.csv"),
+                             ["time_ns", "time_utc", "action", "instrument_id", "order_id", "side", "price",
+                              "volume", "order_type", "success", "error", "call_ms"])
+        self._fills = _Csv(os.path.join(log_dir, "fills.csv"),
+                           ["time_ns", "time_utc", "instrument_id", "side", "price", "volume", "order_id",
+                            "trade_id"])
+        self._events = _Csv(os.path.join(log_dir, "events.csv"), ["time_ns", "time_utc", "event", "detail"])
+        self._pnl = None   # opened at the first snapshot, when the instrument list is known
+
+        self.safe = None
+        self.stopped = False
+        self.kill_reason = None
+        self.disconnects = 0
+        self.peak_pnl = None
+        self.last_pnl = None
+        self._was_connected = True
+        self._seen_trades = {}
+        self._start_ns = None
+        self._next_pnl_ns = 0
+        self._kill_started_ns = None
+
+    # ---- logging ----
+    def _log_action(self, t, action, inst, oid, side, price, volume, order_type, ok, err, call_ms):
+        self._actions.write([t, _utc(t), action, inst, oid, side, price, volume, order_type, ok, err,
+                             round(call_ms, 3)])
+
+    def _event(self, ex, event, detail=""):
+        t = _clock(ex)
+        self._events.write([t, _utc(t), event, detail])
+        print(f"[guard] {_utc(t)} {event} {detail}", file=sys.stderr, flush=True)
+
+    def _log_fills(self, ex):
+        for inst in ex.get_positions():
+            seen = self._seen_trades.setdefault(inst, deque(maxlen=1000))
+            for tr in ex.get_trade_history(inst):
+                if tr.trade_id in seen:
+                    continue
+                seen.append(tr.trade_id)
+                ns = int(tr.timestamp.timestamp() * 1e9)
+                self._fills.write([ns, _utc(ns), tr.instrument_id, tr.side, tr.price, tr.volume, tr.order_id,
+                                   tr.trade_id])
+
+    def _mids(self, ex):
+        mids = {}
+        for inst in ex.get_positions():
+            b = ex.get_last_price_book(inst)
+            if b is not None and b.bids and b.asks:
+                mids[inst] = (b.bids[0].price + b.asks[0].price) / 2
+        return mids
+
+    def _pnl_check(self, ex, now):
+        pnl = ex.get_pnl(valuations=self._mids(ex))   # falls back to last traded price per instrument
+        if pnl is None:
+            return
+        self.last_pnl = pnl
+        self.peak_pnl = pnl if self.peak_pnl is None else max(self.peak_pnl, pnl)
+        if now >= self._next_pnl_ns:
+            self._next_pnl_ns = now + self.pnl_every_ns
+            pc = ex.get_positions_and_cash()
+            insts = sorted(pc)
+            if self._pnl is None:
+                self._pnl = _Csv(os.path.join(self.log_dir, "pnl.csv"),
+                                 ["time_ns", "time_utc", "pnl_mid", "pnl_last_traded", "peak_pnl", "cash"]
+                                 + [f"pos_{i}" for i in insts])
+            ltp = ex.get_pnl()
+            self._pnl.write([now, _utc(now), round(pnl, 4), None if ltp is None else round(ltp, 4),
+                             round(self.peak_pnl, 4), round(sum(v["cash"] for v in pc.values()), 4)]
+                            + [pc[i]["volume"] for i in insts])
+        if pnl < self.peak_pnl - self.max_loss:
+            self._kill(ex, f"pnl {pnl:.2f} is more than {self.max_loss} below peak {self.peak_pnl:.2f}")
+
+    def _check_connection(self, ex):
+        connected = ex.is_connected()
+        if self._was_connected and not connected:
+            self.disconnects += 1
+            self._event(ex, "disconnected", f"count {self.disconnects}")
+            if self.disconnects >= self.max_disconnects:
+                self._kill(ex, f"disconnected {self.disconnects} times")
+        self._was_connected = connected
+
+    def _kill(self, ex, reason):
+        if self.kill_reason is None:
+            self.kill_reason = reason
+            self._kill_started_ns = _clock(ex)
+            self._event(ex, "kill_switch", reason)
+
+    # ---- main entry ----
+    def on_tick(self, exchange):
+        if self.stopped:
+            return
+        if self.safe is None:
+            self.safe = SafeExchange(exchange, self)
+            self._start_ns = _clock(exchange)
+            self._event(exchange, "start", type(self.strategy).__name__)
+        ex = self.safe
+        self._check_connection(exchange)
+        if not exchange.is_connected():
+            exchange.connect()
+            self._was_connected = True
+            self._event(exchange, "reconnected")
+        now = _clock(exchange)
+        self._log_fills(exchange)
+        self._pnl_check(exchange, now)
+        if self.duration_ns is not None and now - self._start_ns >= self.duration_ns:
+            self._kill(exchange, "duration reached")
+        if self.kill_reason is not None:
+            self._shutdown_step(exchange)
+            return
+        try:
+            self.strategy.on_tick(ex)
+        except Exception:
+            traceback.print_exc()
+            self._kill(exchange, "strategy raised: " + traceback.format_exc(limit=1).strip().splitlines()[-1])
+        self._check_connection(exchange)   # a disconnect inside the strategy's calls
+
+    def _pairs(self, ex):
+        insts = set(ex.get_positions())
+        return [(i[:-5], i) for i in insts if i.endswith("_DUAL") and i[:-5] in insts]
+
+    def _group_imbalance(self, ex, orig, dual):
+        """Delta of X + X_DUAL + the futures on X (delta exp(0.03 * tau) per lot)."""
+        pos = ex.get_positions()
+        imb = pos.get(orig, 0) + pos.get(dual, 0)
+        defs = ex.get_instruments()
+        now_s = _clock(ex) / 1e9
+        for n, d in defs.items():
+            t = getattr(d.instrument_type, "name", d.instrument_type)
+            if t == "STOCK_FUTURE" and d.base_instrument_id == orig and pos.get(n, 0):
+                exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
+                imb += pos[n] * math.exp(0.03 * (exp.timestamp() - now_s) / (365 * 86400))
+        return int(round(imb))
+
+    def _shutdown_step(self, exchange):
+        """Cancel all orders, then close pair imbalances in X. Called every loop until done."""
+        ex = self.safe
+        busy = False
+        for inst in exchange.get_positions():
+            if exchange.get_outstanding_orders(inst):
+                busy = True
+                ex.delete_orders(inst)
+        if not busy:
+            for orig, dual in self._pairs(exchange):
+                imb = self._group_imbalance(exchange, orig, dual)
+                if imb == 0:
+                    continue
+                busy = True
+                side = "ask" if imb > 0 else "bid"
+                pos = exchange.get_positions()
+                # close in whichever of X / X_DUAL has more room on that side, at most up to max_pos
+                room = {h: self.max_pos + pos.get(h, 0) if side == "ask" else self.max_pos - pos.get(h, 0)
+                        for h in (orig, dual)}
+                h = max(room, key=room.get)
+                vol = min(abs(imb), room[h])
+                book = exchange.get_last_price_book(h)
+                lv = (book.bids if side == "ask" else book.asks) if book else None
+                if lv and vol > 0:
+                    px = lv[0].price - self.slack if side == "ask" else lv[0].price + self.slack
+                    ex.insert_order(h, price=round(px, 2), volume=vol, side=side, order_type="ioc")
+        timed_out = _clock(exchange) - self._kill_started_ns > self.shutdown_timeout_ns
+        if not busy or timed_out:
+            self._log_fills(exchange)
+            self._next_pnl_ns = 0          # force a final pnl snapshot
+            self._pnl_check(exchange, _clock(exchange))
+            self._event(exchange, "stopped", "timed out with work left" if busy else "clean")
+            self.stopped = True
