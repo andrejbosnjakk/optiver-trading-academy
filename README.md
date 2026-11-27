@@ -177,7 +177,19 @@ Tune window, 5 ms (baseline = safety fixes only):
 The utilisation exit is the first futures change that beats the old engine (+10% at max_pos 30,
 where capacity binds hardest; +1% at 100). A fixed exit at 0 edge recycles capacity too eagerly;
 scaling the threshold with utilisation only gives up edge when capacity is actually scarce.
-The TSLA cap removes every penalty for ~0.5k. Combined, and the out-of-sample test window, are running.
+The TSLA cap removes every penalty for ~0.5k.
+
+Out of sample (test window 26 Nov 18:47 – 27 Nov 08:30, no retuning), utilisation exit + delta_limit 95:
+
+| 5 ms | safety fixes only | + util exit + delta_limit 95 |
+|---|---|---|
+| tune, max_pos 100 | 89,621 (47 penalties) | 90,402 (0) |
+| test, max_pos 30 | **158,280** | 150,625 |
+| test, max_pos 100 | 347,281 (**455** penalties) | **354,756** (0) |
+
+* `delta_limit=95` is kept: it removes every delta penalty (455 on the test window) at no visible cost.
+* `util_exit` did **not** hold out of sample at max_pos 30 (−5%, futures pnl 177.7k → 161.7k after
+  +10% on the tune window); at max_pos 100 the combination is +2%. It stays an option, off by default.
 
 ---
 
