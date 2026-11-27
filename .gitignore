@@ -3,6 +3,7 @@ lean/
 dump/
 fut/
 combined/
+comp/
 optibook_dump/
 *.tar.gz
 fut.part_*

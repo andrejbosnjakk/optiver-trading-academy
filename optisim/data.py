@@ -12,6 +12,8 @@ DATASETS = {
     "dump": ROOT / "dump",          # all instruments incl. options, same period
     "fut": ROOT / "fut",            # stocks, duals, futures, ETF, 26 Nov 14:00 - 27 Nov 08:30 (no book before 14:00)
     "combined": ROOT / "combined",  # dump + fut after 18:46: complete books, 25 Nov 16:08 - 27 Nov 08:30
+    "comp": ROOT / "comp",          # competition exchange (a different instance), 27 Nov 08:00 - 12:53, all
+                                    # instruments; no history before 08:00 -> replay after a warm-up
 }
 DEFAULT_DATA_DIR = DATASETS["lean"]
 ALL_INSTRUMENTS = ["ASML", "ASML_DUAL", "SAP", "SAP_DUAL"]   # the lean set

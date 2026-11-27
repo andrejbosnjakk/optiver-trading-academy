@@ -14,8 +14,8 @@ from collections import deque
 from datetime import datetime, timezone
 
 from .book import Book
-from .common_types import OrderStatus, PriceBook, PriceVolume, Trade, TradeTick
-from .data import ASK, BID, NEW, SIDE_NAMES, SIDES, TRADE, from_ticks
+from .common_types import Order, OrderStatus, PriceBook, PriceVolume, Trade, TradeTick
+from .data import AMENDED, ASK, BID, CANCELLED, FILL, NEW, PARTIAL_FILL, SIDE_NAMES, SIDES, TRADE, from_ticks
 from .exchange_responses import AmendOrderResponse, DeleteOrderResponse, InsertOrderResponse
 from .common_types import InstrumentType
 from .instruments import definitions
@@ -58,6 +58,46 @@ class _OurOrder:
         self.seq = seq
 
 
+class _OrderFeed:
+    """The public per-order feed, as optibook's InfoClient.poll_new_orders gives it live (new, cancelled,
+    fill, partialFill, amended rows of every participant, historical ones only here). An instrument is
+    buffered from its first poll on; rows are converted lazily up to the current replay position."""
+    ACTION_NAMES = {NEW: "new", PARTIAL_FILL: "partialFill", FILL: "fill", CANCELLED: "cancelled", AMENDED: "amended"}
+
+    def __init__(self, sim):
+        self._sim = sim
+        self._scan = None       # global event index scanned so far
+        self._buf = {}          # inst code -> [Order]
+
+    def poll_new_orders(self, instrument_id):
+        sim = self._sim
+        c = sim._code.get(instrument_id)
+        if c is None:
+            return []
+        cur = sim._ev_pos - sim._cn + sim._ci   # _ev_pos is the end of the current chunk
+        if self._scan is None:
+            self._scan = cur
+        if c not in self._buf:
+            self._buf[c] = []
+        if cur > self._scan:
+            ev = sim._ev
+            sl = slice(self._scan, cur)
+            ts, inst, oid, tick, vol, side, act, ioc = (ev[k][sl].tolist() for k in
+                                                         ("ts", "inst", "oid", "tick", "vol", "side", "action", "ioc"))
+            buf, names = self._buf, sim.instruments
+            for j in range(len(ts)):
+                b = buf.get(inst[j])
+                if b is None or act[j] == TRADE:
+                    continue
+                b.append(Order(instrument_id=names[inst[j]], order_id=oid[j], price=from_ticks(tick[j]),
+                               volume=vol[j], side="bid" if side[j] == BID else "ask", username="",
+                               action=self.ACTION_NAMES[act[j]], order_type="ioc" if ioc[j] else "limit",
+                               timestamp=datetime.fromtimestamp(ts[j] / 1e9, tz=timezone.utc)))
+            self._scan = cur
+        out, self._buf[c] = self._buf[c], []
+        return out
+
+
 class SimExchange:
     def __init__(self, events, latency_ms=5.0, max_nr_trade_history=100, instrument_defs=None, option_vol=0.3):
         self.instruments = list(events["instruments"])
@@ -96,6 +136,7 @@ class SimExchange:
         self._ltp = [None] * n_inst
         self._last_mid = [None] * n_inst
         self._action_times = deque()
+        self._i = _OrderFeed(self)   # like optibook's exchange._i: poll_new_orders(instrument_id)
 
         # delta is netted per instrument_group (X, X_DUAL, X futures and X options share one delta)
         group_name = [self.defs[n].instrument_group or n for n in self.instruments]

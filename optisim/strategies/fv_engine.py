@@ -22,6 +22,7 @@ The allocator, every tick:
 Standalone file (no optisim imports): runs unchanged in the sim and live (behind guard.py).
 """
 import math
+import statistics
 import time
 from collections import deque, defaultdict
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ class Opp:
     plans: list = field(default_factory=list)   # [[(instrument, ratio), ...], ...]
     kind: str = "take"
     group: bool = False  # single-leg plans in one delta group: split the hedge by capacity (see _assign_hedge)
+    band: bool = False   # no per-fill hedge: the fill goes into the group delta, hedged by the band (see FVEngine)
 
 
 class Ctx:
@@ -383,7 +385,105 @@ class SmallMM(Module):
         return out
 
 
-MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, SmallMM)}
+# =========================================================================================
+# Fair value from the bots' quote pairs
+# =========================================================================================
+BOT_SIZES = {"ASML": (500, 625, 200)}   # limit-order bot sizes per stock (comp exchange, 27 Nov)
+
+
+class FairValue:
+    """fair(X) = median of the latest bid/ask pair mids of X's limit-order bots, recognised by size in the
+    public per-order feed (exchange._i.poll_new_orders, live and in the sim); the book mid otherwise.
+    X_DUAL -> fair(X); futures on X -> fair(X) * exp(r * tau).
+    Comp 27 Nov: predicts the fair 5 s ahead better than the bots' BBO mid (mean error 0.061 vs 0.071)."""
+
+    def __init__(self, sizes=None):
+        self.sizes = BOT_SIZES if sizes is None else sizes
+        self.last = {}      # (X, size, side) -> latest price
+
+    def update(self, exchange):
+        feed = getattr(exchange, "_i", None)
+        if feed is None or not hasattr(feed, "poll_new_orders"):
+            return
+        for x, sizes in self.sizes.items():
+            for o in feed.poll_new_orders(x):
+                if o.action == "new" and o.order_type == "limit" and o.volume in sizes:
+                    self.last[(x, o.volume, o.side)] = o.price
+
+    def stock(self, x, ctx):
+        mids = [(self.last[(x, v, "bid")] + self.last[(x, v, "ask")]) / 2 for v in self.sizes.get(x, ())
+                if (x, v, "bid") in self.last and (x, v, "ask") in self.last]
+        return statistics.median(mids) if mids else ctx.mid(x)
+
+    def __call__(self, iid, ctx):
+        d = ctx.defs[iid]
+        t = _type(d)
+        if t == "STOCK_FUTURE":
+            s = self.stock(d.base_instrument_id, ctx)
+            return None if s is None else s * math.exp(R * ctx.tau(iid))
+        if iid.endswith("_DUAL"):
+            return self.stock(iid[:-5], ctx)
+        return self.stock(iid, ctx)
+
+
+class FutMM(Module):
+    """Passive quotes in each future on X and in X_DUAL, around fair = FairValue.
+    ask = max(fair + min_edge, best other ask - tick), bid symmetric, size 50. A quote is kept until fair
+    moves more than `requote` from where it was set or it is no longer the best price; then it is reset.
+    Fills are not hedged one by one: they go into the X group delta, which the engine's band hedges.
+    Target: the uninformed 50-lot IOC taker (~54/min per expiry, ~58/min in X_DUAL; ~38% would trade at
+    fair+0.2, ~32% at fair+0.5, zero markout)."""
+    name = "fut_mm"
+
+    def __init__(self, base="ASML", min_edge=0.10, size=50, requote=0.03):
+        self.base, self.min_edge, self.size, self.requote = base, min_edge, size, requote
+        self._set_fair = {}            # (inst, side) -> fair when the quote was set
+        self.best_ticks = defaultdict(int)
+        self.ticks = 0
+
+    def setup(self, defs):
+        futs = sorted(n for n in defs if _type(defs[n]) == "STOCK_FUTURE" and defs[n].base_instrument_id == self.base)
+        self.insts = futs + ([self.base + "_DUAL"] if self.base + "_DUAL" in defs else [])
+        self.inputs = self.insts + [self.base]
+
+    def opportunities(self, ctx):
+        out = []
+        self.ticks += 1
+        for inst in self.insts:
+            fair = ctx.fv(inst)
+            if fair is None:
+                continue
+            t = ctx.tick(inst)
+            mine = {o.side: o for o in ctx.orders.get(inst, {}).values()}
+            for side, sgn in (("bid", -1), ("ask", 1)):
+                other = ctx.best(inst, side, exclude_own=True)
+                cur = mine.get(side)
+                if cur is not None:
+                    top = ctx.best(inst, side)
+                    if top and abs(top[0] - cur.price) < 1e-9:
+                        self.best_ticks[(inst, side)] += 1
+                keep = False
+                f0 = self._set_fair.get((inst, side))
+                if cur is not None and f0 is not None and abs(fair - f0) <= self.requote:
+                    still_best = other is None or (cur.price <= other[0] + 1e-9 if side == "ask"
+                                                   else cur.price >= other[0] - 1e-9)
+                    keep = still_best
+                if keep:
+                    px = cur.price
+                else:
+                    if side == "ask":
+                        px = fair + self.min_edge if other is None else max(fair + self.min_edge, other[0] - t)
+                        px = round_to_tick(px, t, True)
+                    else:
+                        px = fair - self.min_edge if other is None else min(fair - self.min_edge, other[0] + t)
+                        px = round_to_tick(px, t, False)
+                    self._set_fair[(inst, side)] = fair
+                out.append(Opp(self.name, inst, side, px, self.size, sgn * (px - fair), [], "quote", band=True))
+        return out
+
+
+MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, SmallMM,
+                               FutMM)}
 
 
 # =========================================================================================
@@ -401,15 +501,22 @@ DEFAULT_MODULES = {
     "pcp": dict(min_edge=0.20),
 }
 DEFAULT_ON = ("dual_arb", "stock_futures", "etf_futures", "index_basket", "pcp")
-GROUP_MODULES = ("dual_arb", "dual_mm", "stock_futures")   # their hedges live in the X/X_DUAL/X futures group
+GROUP_MODULES = ("dual_arb", "dual_mm", "stock_futures", "fut_mm")   # their hedges live in the X/X_DUAL/X futures group
 
 
 class FVEngine:
     def __init__(self, modules=None, position_limit=30, max_actions_per_s=20, hedge_slack=0.05, unwind=1.0,
-                 hedge_wait_ms=200, delta_limit=95):
+                 hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
-        Module instances, or {module name: kwargs}."""
+        Module instances, or {module name: kwargs}.
+        band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
+        is left alone while |delta| <= hi; beyond it, it is hedged back to lo, spread over X / X_DUAL by
+        their room. Without a band every residual >= 1 lot is hedged (per-fill hedges + reconciliation).
+        fair_sizes: {stock: bot sizes} for FairValue (default BOT_SIZES)."""
+        self.band = tuple(band) if band else None
+        self.fair = FairValue(fair_sizes)
+        self._ctx = None
         if modules is None:
             modules = {k: DEFAULT_MODULES[k] for k in DEFAULT_ON}
         if isinstance(modules, str):
@@ -453,6 +560,7 @@ class FVEngine:
                 if len(stocks) + len(futs) > 1:
                     self.groups[b] = (stocks, futs)
         self._stock_leg = {h: b for b, (st, _) in self.groups.items() for h in st}
+        self._grp_of = {i: b for b, (st, fu) in self.groups.items() for i in st + fu}
         self._solo = {n for n in self.names if _type(self.defs[n]) == "STOCK" and not n.endswith("_DUAL")
                       and n not in self._stock_leg and n + "_DUAL" not in self.defs}
 
@@ -479,6 +587,22 @@ class FVEngine:
                 self._resid_since.pop(b, None)
                 continue
             d = self._group_delta(b, now)
+            if self.band:
+                lo, hi = self.band
+                if abs(d) <= hi:
+                    continue
+                amt = d - math.copysign(lo, d)            # > 0: sell delta
+                side = "ask" if amt > 0 else "bid"
+                caps = {h: max(0.0, self._capacity(h, side)) for h in stocks}
+                tot = sum(caps.values())
+                if tot <= 0:
+                    continue
+                amt = math.copysign(min(abs(amt), tot), amt)
+                for h in stocks:
+                    self.owed[h] -= amt * caps[h] / tot
+                self.stats["band"]["hedges"] += 1
+                self.stats["band"]["lots"] += abs(amt)
+                continue
             if abs(d) < 1:
                 self._resid_since.pop(b, None)
                 continue
@@ -490,6 +614,34 @@ class FVEngine:
             self.owed[h] -= round(d)
             self.stats["reconcile"]["lots"] += abs(round(d))
             self._resid_since.pop(b, None)
+
+    def _w(self, inst, now):
+        """Delta per lot within its group: exp(r tau) for a future, 1 for a stock or dual."""
+        d = self.defs[inst]
+        if _type(d) != "STOCK_FUTURE":
+            return 1.0
+        exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
+        return math.exp(R * (exp.timestamp() - now / 1e9) / (365 * 86400))
+
+    def _band_room(self, inst, side, now):
+        """Lots of a band quote that can fill without the group delta passing band_hi plus all the
+        hedge room left in X / X_DUAL, counting our other band quotes on the same side as filled."""
+        b = self._grp_of.get(inst)
+        if b is None or not self.band:
+            return float("inf")
+        stocks, futs = self.groups[b]
+        sgn = 1 if side == "bid" else -1
+        hedge_side = "ask" if side == "bid" else "bid"
+        cap = sum(max(0.0, self._capacity(h, hedge_side)) for h in stocks)
+        pending = 0.0
+        for i2 in stocks + futs:
+            oid = self._quotes.get((i2, side))
+            if i2 != inst and oid is not None:
+                o = self._ex.get_outstanding_orders(i2).get(oid)
+                if o is not None:
+                    pending += o.volume * self._w(i2, now)
+        room = cap + self.band[1] - sgn * self._group_delta(b, now) - pending
+        return max(0.0, room) / self._w(inst, now)
 
     def _used(self, now):
         while self._sent and self._sent[0] <= now - 1_000_000_000:
@@ -512,6 +664,10 @@ class FVEngine:
                     module, plans, group = self._take_plans[tr.order_id]
                     self.stats[module]["fills"] += 1
                     self.stats[module]["lots"] += abs(q)
+                    if self._ctx is not None:   # edge captured vs fair, per lot (sell above / buy below fair)
+                        f = self.fair(n, self._ctx)
+                        if f is not None:
+                            self.stats[module]["edge_lots"] += (f - tr.price) * q
                     if plans:
                         self._assign_hedge(q, plans, group, module)
 
@@ -551,12 +707,13 @@ class FVEngine:
             if module not in GROUP_MODULES and h in self._stock_leg:
                 self._foreign[h] -= q * r
 
-    def _capacity(self, inst, side):
+    def _capacity(self, inst, side, replacing_quote=False):
         """Lots that can still be added on 'side' with the worst case (position + owed hedges + open
-        orders on that side, excluding our quote on that side, which gets replaced) within max_pos."""
+        orders on that side) within the limit. replacing_quote: leave out our quote on that side (only
+        when sizing that quote itself, which gets replaced; a take must count it, it stays)."""
         owed = self.owed.get(inst, 0.0)   # worst case: owed hedges count only when they add to this side
         pos = self._ex.get_positions().get(inst, 0) + (max(owed, 0.0) if side == "bid" else min(owed, 0.0))
-        quote = self._quotes.get((inst, side))
+        quote = self._quotes.get((inst, side)) if replacing_quote else None
         open_vol = sum(o.volume for oid, o in self._ex.get_outstanding_orders(inst).items()
                        if o.side == side and oid != quote)
         lim = self._limit(inst)
@@ -575,9 +732,12 @@ class FVEngine:
         if self.defs is None:
             self._setup(exchange)
         now = now_ns(exchange)
+        self.fair.update(exchange)
         self._process_fills(exchange, self.names)
         self._reconcile_groups(now)
         ctx = Ctx(exchange, self.defs, self.names, now)
+        ctx.fv = lambda iid, c=ctx: self.fair(iid, c)
+        self._ctx = ctx
         self._send_hedges(exchange, ctx, now)
         opps = [o for m in self.modules for o in m.opportunities(ctx)]
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
@@ -703,7 +863,9 @@ class FVEngine:
                 oid = None
             size = 0
             if o is not None:
-                size = min(o.size, int(self._capacity(inst, side)))
+                size = min(o.size, int(self._capacity(inst, side, replacing_quote=True)))
+                if o.band:
+                    size = min(size, int(self._band_room(inst, side, now)))
                 for h, r in (o.plans[0] if o.plans else []):
                     hedge_side = "ask" if (r > 0) == (side == "bid") else "bid"
                     size = min(size, int(self._capacity(h, hedge_side) / abs(r)))
