@@ -95,6 +95,40 @@ class Ctx:
         return self.defs[inst].tick_size
 
 
+class _Done:
+    def __init__(self, r):
+        self.r = r
+
+    def result(self):
+        return self.r
+
+
+class _SyncBatch:
+    """Same interface as guard.SafeExchange.batch() for exchanges without one (the sim): each action
+    runs at once; flush() does nothing."""
+
+    def __init__(self, ex, on_action=None):
+        self.ex, self.on_action = ex, on_action
+
+    def _do(self, fn, inst, kw):
+        r = fn(inst, **kw)
+        if self.on_action:
+            self.on_action()      # the action ran now: fills may have changed positions
+        return _Done(r)
+
+    def insert(self, inst, **kw):
+        return self._do(self.ex.insert_order, inst, kw)
+
+    def amend(self, inst, **kw):
+        return self._do(self.ex.amend_order, inst, kw)
+
+    def delete(self, inst, **kw):
+        return self._do(self.ex.delete_order, inst, kw)
+
+    def flush(self):
+        pass
+
+
 def round_to_tick(price, tick, up):
     n = price / tick
     n = math.ceil(n - 1e-9) if up else math.floor(n + 1e-9)
@@ -517,6 +551,7 @@ class FVEngine:
         self.band = tuple(band) if band else None
         self.fair = FairValue(fair_sizes)
         self._ctx = None
+        self._pc = None
         if modules is None:
             modules = {k: DEFAULT_MODULES[k] for k in DEFAULT_ON}
         if isinstance(modules, str):
@@ -570,7 +605,7 @@ class FVEngine:
     def _group_delta(self, b, now):
         """Net delta of our own group trades: positions + owed hedges, minus other modules' hedges."""
         stocks, futs = self.groups[b]
-        pos = self._ex.get_positions()
+        pos = self._positions()
         d = sum(pos.get(h, 0) + self.owed.get(h, 0.0) - self._foreign[h] for h in stocks)
         for f in futs:
             exp = self.defs[f].expiry
@@ -635,6 +670,8 @@ class FVEngine:
         cap = sum(max(0.0, self._capacity(h, hedge_side)) for h in stocks)
         pending = 0.0
         for i2 in stocks + futs:
+            if i2 != inst:
+                pending += getattr(self, "_batch_new", {}).get((i2, side), 0) * self._w(i2, now)
             oid = self._quotes.get((i2, side))
             if i2 != inst and oid is not None:
                 o = self._ex.get_outstanding_orders(i2).get(oid)
@@ -650,9 +687,17 @@ class FVEngine:
 
     def _send(self, exchange, fn, *args, **kw):
         self._sent.append(now_ns(exchange))
+        self._pc = None
         return fn(*args, **kw)
 
+    def _positions(self):
+        """get_positions(), cached within a pass; dropped after every order action and fill check."""
+        if self._pc is None:
+            self._pc = self._ex.get_positions()
+        return self._pc
+
     def _process_fills(self, exchange, names):
+        self._pc = None
         for n in names:
             for tr in exchange.poll_new_trades(n):
                 q = tr.volume if tr.side == "bid" else -tr.volume
@@ -688,7 +733,7 @@ class FVEngine:
                     break
                 room = self._capacity(h, side)
                 if h not in self._stock_leg:
-                    room = min(room, sgn * (self._ex.get_positions().get(h, 0) + self.owed.get(h, 0.0)))
+                    room = min(room, sgn * (self._positions().get(h, 0) + self.owed.get(h, 0.0)))
                 n = min(left, max(0.0, room) / r)
                 if n > 0:
                     self.owed[h] -= sgn * n * r
@@ -712,7 +757,7 @@ class FVEngine:
         orders on that side) within the limit. replacing_quote: leave out our quote on that side (only
         when sizing that quote itself, which gets replaced; a take must count it, it stays)."""
         owed = self.owed.get(inst, 0.0)   # worst case: owed hedges count only when they add to this side
-        pos = self._ex.get_positions().get(inst, 0) + (max(owed, 0.0) if side == "bid" else min(owed, 0.0))
+        pos = self._positions().get(inst, 0) + (max(owed, 0.0) if side == "bid" else min(owed, 0.0))
         quote = self._quotes.get((inst, side)) if replacing_quote else None
         open_vol = sum(o.volume for oid, o in self._ex.get_outstanding_orders(inst).items()
                        if o.side == side and oid != quote)
@@ -729,6 +774,7 @@ class FVEngine:
     # ---- main ----
     def on_tick(self, exchange):
         self._ex = exchange
+        self._pc = None
         if self.defs is None:
             self._setup(exchange)
         now = now_ns(exchange)
@@ -743,7 +789,28 @@ class FVEngine:
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
         self._maintain_quotes(exchange, ctx, [o for o in opps if o.kind == "quote"])
 
+    def _batch(self, exchange):
+        """Live behind the guard: order actions go out together, one round trip per batch."""
+        if hasattr(exchange, "batch"):
+            return exchange.batch()
+        return _SyncBatch(exchange, on_action=lambda: setattr(self, "_pc", None))
+
     def _send_hedges(self, exchange, ctx, now):
+        batch, sent = self._batch(exchange), []
+        try:
+            self._queue_hedges(exchange, ctx, now, batch, sent)
+        finally:
+            batch.flush()
+            self._pc = None
+        for inst, p in sent:
+            r = p.result()
+            if r.success:
+                self._hedge_ids[r.order_id] = inst
+                self._inflight[inst] = (r.order_id, now)
+        if sent:
+            self._process_fills(exchange, [inst for inst, _ in sent])
+
+    def _queue_hedges(self, exchange, ctx, now, batch, sent):
         for inst, q in sorted(self.owed.items(), key=lambda kv: -abs(kv[1])):
             lots = int(round(q))
             if lots == 0:
@@ -755,7 +822,7 @@ class FVEngine:
                 return
             side = "bid" if lots > 0 else "ask"
             # never send a hedge past the limit (it would disconnect, and be retried every tick)
-            pos = exchange.get_positions().get(inst, 0)
+            pos = self._positions().get(inst, 0)
             open_vol = sum(o.volume for o in exchange.get_outstanding_orders(inst).values() if o.side == side)
             lim = self._limit(inst)
             room = (lim - pos if side == "bid" else lim + pos) - open_vol
@@ -765,22 +832,18 @@ class FVEngine:
             px = self._hedge_price(ctx, inst, side)
             if px is None:
                 continue
-            r = self._send(exchange, exchange.insert_order, inst, price=px, volume=abs(lots), side=side,
-                           order_type="ioc")
-            if r.success:
-                self._hedge_ids[r.order_id] = inst
-                self._inflight[inst] = (r.order_id, now)
-                self._process_fills(exchange, [inst])
+            self._sent.append(now_ns(exchange))
+            sent.append((inst, batch.insert(inst, price=px, volume=abs(lots), side=side, order_type="ioc")))
 
     def _required_edge(self, module, inst, side):
-        p = self._ex.get_positions().get(inst, 0) * (1 if side == "bid" else -1)
+        p = self._positions().get(inst, 0) * (1 if side == "bid" else -1)
         return max(0.0, module.min_edge * (1 + self.unwind * p / self.max_pos))
 
     def _exit_lots(self, module, inst, side):
         """Lots this trade may do at exit_edge: only what brings the position back towards 0."""
         if getattr(module, "exit_edge", None) is None:
             return 0
-        return max(0, -self._ex.get_positions().get(inst, 0) * (1 if side == "bid" else -1))
+        return max(0, -self._positions().get(inst, 0) * (1 if side == "bid" else -1))
 
     def _takes(self, exchange, ctx, opps):
         mods = {m.name: m for m in self.modules}
@@ -788,7 +851,7 @@ class FVEngine:
         for o in opps:
             m = mods[o.module]
             if getattr(m, "util_exit", False):
-                p = self._ex.get_positions().get(o.instrument, 0) * (1 if o.side == "bid" else -1)
+                p = self._positions().get(o.instrument, 0) * (1 if o.side == "bid" else -1)
                 if p < 0 and o.edge > m.min_edge * (1 - 2 * -p / self.max_pos):
                     ranked.append((o, -p))   # reducing: utilisation threshold, capped at the position
                 elif p >= 0 and o.edge > self._required_edge(m, o.instrument, o.side):
@@ -815,7 +878,7 @@ class FVEngine:
                     hedge_side = "ask" if o.side == "bid" else "bid"
                     c = max(0.0, self._capacity(h, hedge_side))
                     if h not in self._stock_leg:   # fresh position + owed: earlier takes this tick count
-                        p = exchange.get_positions().get(h, 0) + self.owed.get(h, 0.0)
+                        p = self._positions().get(h, 0) + self.owed.get(h, 0.0)
                         c = min(c, max(0.0, (1 if o.side == "bid" else -1) * p))
                     room += c / r
                 size = min(size, int(room + 1e-9))
@@ -846,6 +909,24 @@ class FVEngine:
                 self._send_hedges(exchange, Ctx(exchange, self.defs, self.names, now_ns(exchange)), now_ns(exchange))
 
     def _maintain_quotes(self, exchange, ctx, opps):
+        batch, inserts = self._batch(exchange), []
+        self._batch_new = {}
+        try:
+            self._queue_quotes(exchange, ctx, opps, batch, inserts)
+        finally:
+            batch.flush()
+            self._batch_new = {}
+            self._pc = None
+        for key, o, p in inserts:
+            r = p.result()
+            if r.success:
+                self._quotes[key] = r.order_id
+                self._take_plans[r.order_id] = (o.module, o.plans, o.group)
+
+    def _queue_quotes(self, exchange, ctx, opps, batch, inserts):
+        """Decide every quote action and queue it on the batch (deletes before the inserts that
+        replace them). A replacing insert is sized as if the old quote could still fill completely:
+        live, the delete and insert are in flight together."""
         want = {}
         for o in sorted(opps, key=lambda o: -o.edge):
             want.setdefault((o.instrument, o.side), o)
@@ -871,7 +952,8 @@ class FVEngine:
                     size = min(size, int(self._capacity(h, hedge_side) / abs(r)))
             if size < 1:
                 if cur:
-                    self._send(exchange, exchange.delete_order, inst, order_id=oid)
+                    self._sent.append(now)
+                    batch.delete(inst, order_id=oid)
                     self._quotes.pop((inst, side), None)
                 continue
             if cur and abs(cur.price - o.price) < 1e-9:
@@ -879,20 +961,17 @@ class FVEngine:
                     if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
                         size = max(cur.volume, size - cur.volume)
                     if size != cur.volume:
-                        self._send(exchange, exchange.amend_order, inst, order_id=oid, volume=size)
+                        self._sent.append(now)
+                        batch.amend(inst, order_id=oid, volume=size)
                 continue
             if cur:
-                if self._used(now) + 2 > self.budget:
-                    self._send(exchange, exchange.delete_order, inst, order_id=oid)
-                    self._quotes.pop((inst, side), None)
-                    continue
-                self._send(exchange, exchange.delete_order, inst, order_id=oid)
+                size = min(size, int(self._capacity(inst, side)))   # counts the old quote as if it fills
+                self._sent.append(now)
+                batch.delete(inst, order_id=oid)
                 self._quotes.pop((inst, side), None)
-                size = min(size, int(self._capacity(inst, side)))   # fresh: fills may have landed
-                if size < 1:
+                if size < 1 or self._used(now) >= self.budget:
                     continue
-            r = self._send(exchange, exchange.insert_order, inst, price=o.price, volume=size, side=side,
-                           order_type="limit")
-            if r.success:
-                self._quotes[(inst, side)] = r.order_id
-                self._take_plans[r.order_id] = (o.module, o.plans, o.group)
+            self._sent.append(now)
+            self._batch_new[(inst, side)] = size
+            inserts.append(((inst, side), o, batch.insert(inst, price=o.price, volume=size, side=side,
+                                                          order_type="limit")))

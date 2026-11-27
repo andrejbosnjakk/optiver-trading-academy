@@ -195,6 +195,27 @@ The TSLA cap removes every penalty for ~0.5k. Combined, and the out-of-sample te
 
 `live/flatten.py` cancels everything and closes all positions.
 
+### Speed: event-driven loop and batched actions
+optibook runs all network I/O on a background asyncio thread; every sync call (`insert_order`, ...)
+schedules a coroutine there and blocks for the reply — one round trip (2–4 ms live) per action.
+
+* **Event-driven.** `InfoClient.add_message_callback` is called on the network thread for every info
+  message (book, order event, trade tick). The callback only stores (exchange timestamp, receive time)
+  and sets a `threading.Event`; the main loop blocks on it and runs one pass on the latest state. No
+  polling or sleep; messages that arrive during a pass coalesce into the next one; a 50 ms idle
+  wake-up keeps timers running in a quiet market.
+* **Batched actions.** `SafeExchange.batch()` schedules each insert/amend/delete coroutine on the loop at
+  once (in call order, so a delete goes out before the insert that replaces it) and collects the replies
+  at `flush()`: a batch of N costs ~1 round trip instead of N. The engine batches hedges and quote
+  updates; a take stays synchronous because its hedge depends on the fill. A replacing quote is sized as
+  if the old one could still fill completely, since both are in flight together.
+* **Light per-event path.** No pandas; fill logging and the pnl check run after the strategy, at most
+  every 100 ms; positions are cached within a pass and dropped after every action.
+* **Measured.** Fake optibook client (real asyncio loop thread): event → first order sent 66–106 µs
+  median; 5 batched inserts ≈ 1 round trip vs 5 sync ≈ 5. Engine pass on comp (all modules + fut_mm):
+  0.33 ms median, 2.7 ms p99. Every action logs `react_us` (receive → send) and `exch_to_send_us`
+  (exchange timestamp → send) to check this live.
+
 ```
 python -u live_runner.py fv_engine:FVEngine --param modules=dual_arb,stock_futures,etf_futures,pcp     --param position_limit=100 --param max_actions_per_s=24 --max-pos 100 --max-actions-per-s 24     --max-loss 1500 --log-dir logs3
 ```

@@ -15,18 +15,28 @@ guard stops calling the strategy, cancels all orders, closes every group imbalan
 (X + X_DUAL + futures on X * exp(0.03 tau)) with IOCs in X or X_DUAL, and sets .stopped. Shutdown actions obey the same rate limit,
 so they may take a few loops; it gives up after shutdown_timeout_s.
 
+Speed (live): the runner wakes the guard on every info-feed message (EventFeed), and the strategy can
+send several order actions at once without waiting for each reply (SafeExchange.batch(): the coroutines
+go straight to optibook's asyncio loop, replies are collected at flush, ~1 round trip per batch).
+Fill logging and the pnl check run after the strategy, throttled to every check_every_ms.
+
 Logs (CSV, flushed on every line so they can be downloaded mid-run), in log_dir:
-  actions.csv  every order action incl. refusals, with the wall-clock duration of the call
+  actions.csv  every order action incl. refusals, with the wall-clock duration of the call and the
+               reaction time: react_us = our send time - local receive time of the triggering
+               message; exch_to_send_us = our send time - the exchange's timestamp of that message
+               (includes the feed's network delay and any clock offset)
   fills.csv    every own trade (from get_trade_history, deduplicated by trade_id)
   pnl.csv      pnl at mid and at last traded price, cash and positions, every pnl_every_s
   events.csv   connects, disconnects, kill switch
 
 Standalone file (no optisim imports): copy it next to live_runner.py in the cloud.
 """
+import asyncio
 import csv
 import math
 import os
 import sys
+import threading
 import time
 import traceback
 from collections import deque
@@ -67,6 +77,119 @@ class _Csv:
         self._f.close()
 
 
+class EventFeed:
+    """Wakes the main loop on every info-feed message (books, order events, trade ticks), via optibook's
+    InfoClient.add_message_callback; the callback runs on optibook's network thread and only stores
+    (exchange timestamp, local receive time) and sets an Event."""
+
+    def __init__(self):
+        self.evt = threading.Event()
+        self.last = (None, None)     # (exchange ts ns, local receive ns) of the latest message
+        self.count = 0
+
+    def attach(self, exchange):
+        info = getattr(exchange, "_i", None)
+        if info is None or not hasattr(info, "add_message_callback"):
+            return False
+        info.add_message_callback(self._on_msg)
+        for c in (info, getattr(exchange, "_e", None)):
+            if c is not None and hasattr(c, "add_disconnect_callback"):
+                c.add_disconnect_callback(lambda *a, **k: self.evt.set())
+        return True
+
+    def _on_msg(self, msg):
+        self.last = (msg.timestamp, time.time_ns())
+        self.count += 1
+        self.evt.set()
+
+    def wait(self, timeout):
+        """Block until a message arrives (or timeout). Returns the trigger (exchange ts, receive ns);
+        (None, now) on a timeout. Clearing before the caller reads the state means a message arriving
+        while we work wakes the next wait at once (updates coalesce; nothing is missed)."""
+        got = self.evt.wait(timeout)
+        self.evt.clear()
+        return self.last if got else (None, time.time_ns())
+
+
+class _Pending:
+    """Reply of a batched action; result() is valid after the batch is flushed."""
+
+    def __init__(self, resp=None):
+        self.resp, self.fut, self.meta = resp, None, None
+
+    def result(self):
+        return self.resp
+
+
+class _Batch:
+    """Order actions sent without waiting for each reply. Live (optibook client): each coroutine is
+    scheduled on optibook's asyncio loop at once, in call order (so a delete goes out before the insert
+    that replaces it); flush() waits for all replies. Elsewhere (sim): actions run synchronously."""
+
+    def __init__(self, safe):
+        self.s = safe
+        self.items = []
+        self.added = {}              # (instrument, side) -> volume inserted in this batch (worst case)
+        ex = safe._ex
+        self.live = hasattr(ex, "_e") and hasattr(ex, "_wrapper")
+
+    def insert(self, instrument_id, *, price, volume, side, order_type="limit"):
+        if not self.live:
+            return _Pending(self.s.insert_order(instrument_id, price=price, volume=volume, side=side,
+                                                order_type=order_type))
+        key = (instrument_id, side)
+        check = lambda: self.s._worst_case_error(instrument_id, side, volume + self.added.get(key, 0))
+        meta = ("insert", instrument_id, None, side, price, volume, order_type)
+        p = self.s._submit(meta, lambda e: e.insert_order(instrument_id=instrument_id, price=price, volume=volume,
+                                                          side=side, order_type=order_type), check)
+        if p.fut is not None:
+            self.added[key] = self.added.get(key, 0) + volume
+            self.items.append(p)
+        return p
+
+    def amend(self, instrument_id, *, order_id, volume):
+        if not self.live:
+            return _Pending(self.s.amend_order(instrument_id, order_id=order_id, volume=volume))
+        cur = self.s._ex.get_outstanding_orders(instrument_id).get(order_id)
+
+        def check():
+            if cur is not None and volume > cur.volume:
+                return self.s._worst_case_error(instrument_id, cur.side, volume - cur.volume)
+            return None
+        meta = ("amend", instrument_id, order_id, cur.side if cur else None, cur.price if cur else None, volume, None)
+        p = self.s._submit(meta, lambda e: e.amend_order(instrument_id, order_id, volume), check)
+        if p.fut is not None:
+            self.items.append(p)
+        return p
+
+    def delete(self, instrument_id, *, order_id):
+        if not self.live:
+            return _Pending(self.s.delete_order(instrument_id, order_id=order_id))
+        meta = ("delete", instrument_id, order_id, None, None, None, None)
+        p = self.s._submit(meta, lambda e: e.delete_order(instrument_id, order_id), None)
+        if p.fut is not None:
+            self.items.append(p)
+        return p
+
+    def flush(self):
+        for p in self.items:
+            try:
+                r = p.fut.result(timeout=5)
+                err = None if r.success else r.error_reason
+            except Exception as e:
+                r, err = None, f"failed: {type(e).__name__}: {e}"
+            sent_ns, t0, trig, meta = p.meta
+            action, inst, oid, side, price, volume, otype = meta
+            if r is not None and getattr(r, "order_id", None) is not None:
+                oid = r.order_id
+            self.s._g._log_action(sent_ns, action, inst, oid, side, price, volume, otype, err is None, err,
+                                  (time.perf_counter() - t0) * 1e3, trig)
+            p.resp = r if r is not None else Refused(err)
+        self.items = []
+        self.added = {}
+        self.s._g._check_connection(self.s._ex)
+
+
 # words in a failed login's error that mean we are blocked; the exact optibook text is not known
 BLACKLIST_WORDS = ("blacklist", "black list", "banned", "blocked")
 
@@ -81,6 +204,29 @@ class SafeExchange:
 
     def __getattr__(self, name):   # getters, sim_time_ns, ... go straight through
         return getattr(self._ex, name)
+
+    def batch(self):
+        return _Batch(self)
+
+    def _submit(self, meta, coro_fn, check):
+        """Check (rate, connected, worst case) and schedule the coroutine on optibook's loop without
+        waiting. Returns a _Pending: with .fut set when sent, or resolved to Refused."""
+        err = None if self.rate_available() > 0 else "refused: local rate limit"
+        if err is None and not self._ex.is_connected():
+            err = "refused: not connected"
+        if err is None and check is not None:
+            err = check()
+        sent_ns = _clock(self._ex)
+        trig = self._g.trigger
+        if err is not None:
+            action, inst, oid, side, price, volume, otype = meta
+            self._g._log_action(sent_ns, action, inst, oid, side, price, volume, otype, False, err, 0.0, trig)
+            return _Pending(Refused(err))
+        self._sent.append(sent_ns)
+        p = _Pending()
+        p.meta = (sent_ns, time.perf_counter(), trig, meta)
+        p.fut = asyncio.run_coroutine_threadsafe(coro_fn(self._ex._e), self._ex._wrapper.get_loop())
+        return p
 
     # ---- checks ----
     def rate_available(self):
@@ -118,7 +264,7 @@ class SafeExchange:
         else:
             r, ok = None, False
         self._g._log_action(sent_ns, action, instrument_id, order_id, side, price, volume, order_type, ok, err,
-                            (time.perf_counter() - t0) * 1e3)
+                            (time.perf_counter() - t0) * 1e3, self._g.trigger)
         self._g._check_connection(self._ex)
         if r is None:
             return Refused(err)
@@ -164,11 +310,15 @@ class SafeExchange:
 class Guard:
     def __init__(self, strategy, max_pos=30, max_loss=500.0, max_disconnects=2, max_actions_per_s=20,
                  log_dir="logs", pnl_every_s=1.0, hedge_slack=0.02, duration_s=None, shutdown_timeout_s=10.0,
-                 exchange_factory=None):
+                 exchange_factory=None, check_every_ms=100):
         """exchange_factory: callable returning a new, unconnected Exchange. If given, every reconnect
         uses a fresh client (a dropped client can keep stale state); if None, the same one reconnects."""
         self.strategy = strategy
         self.exchange_factory = exchange_factory
+        self.trigger = (None, None)     # (exchange ts, local receive ns) of the message that woke this tick
+        self.feed = None                # EventFeed, set by the runner; re-attached on reconnect
+        self.check_every_ns = int(check_every_ms * 1e6)
+        self._next_check_ns = 0
         self.exchange = None            # the client in use (replaced on reconnect)
         self._next_reconnect_ns = 0
         self._reconnect_wait_s = 1.0
@@ -185,7 +335,8 @@ class Guard:
         self.log_dir = log_dir
         self._actions = _Csv(os.path.join(log_dir, "actions.csv"),
                              ["time_ns", "time_utc", "action", "instrument_id", "order_id", "side", "price",
-                              "volume", "order_type", "success", "error", "call_ms"])
+                              "volume", "order_type", "success", "error", "call_ms", "trigger_exch_ns",
+                              "react_us", "exch_to_send_us"])
         self._fills = _Csv(os.path.join(log_dir, "fills.csv"),
                            ["time_ns", "time_utc", "instrument_id", "side", "price", "volume", "order_id",
                             "trade_id"])
@@ -205,9 +356,13 @@ class Guard:
         self._kill_started_ns = None
 
     # ---- logging ----
-    def _log_action(self, t, action, inst, oid, side, price, volume, order_type, ok, err, call_ms):
+    def _log_action(self, t, action, inst, oid, side, price, volume, order_type, ok, err, call_ms,
+                    trig=(None, None)):
+        exch, recv = trig if trig else (None, None)
         self._actions.write([t, _utc(t), action, inst, oid, side, price, volume, order_type, ok, err,
-                             round(call_ms, 3)])
+                             round(call_ms, 3), exch,
+                             None if recv is None else round((t - recv) / 1e3, 1),
+                             None if exch is None else round((t - exch) / 1e3, 1)])
 
     def _event(self, ex, event, detail=""):
         t = _clock(ex)
@@ -285,11 +440,11 @@ class Guard:
             if exchange is None:
                 return
         now = _clock(exchange)
-        self._log_fills(exchange)
-        self._pnl_check(exchange, now)
         if self.duration_ns is not None and now - self._start_ns >= self.duration_ns:
             self._kill(exchange, "duration reached")
         if self.kill_reason is not None:
+            self._log_fills(exchange)
+            self._pnl_check(exchange, now)
             self._shutdown_step(exchange)
             return
         try:
@@ -298,6 +453,12 @@ class Guard:
             traceback.print_exc()
             self._kill(exchange, "strategy raised: " + traceback.format_exc(limit=1).strip().splitlines()[-1])
         self._check_connection(exchange)   # a disconnect inside the strategy's calls
+        # bookkeeping off the reaction path: after the strategy, at most every check_every_ms
+        now = _clock(exchange)
+        if now >= self._next_check_ns:
+            self._next_check_ns = now + self.check_every_ns
+            self._log_fills(exchange)
+            self._pnl_check(exchange, now)
 
     def _reconnect(self, old):
         """Reconnect with a fresh client. Blacklisted -> stop for good (retrying cannot help and may
@@ -326,6 +487,8 @@ class Guard:
                 pass
         self.exchange = new
         self.safe._ex = new
+        if self.feed is not None:
+            self.feed.attach(new)
         self._reconnect_wait_s = 1.0
         self._was_connected = True
         self._event(new, "reconnected", "fresh client" if new is not old else "same client")

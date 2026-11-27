@@ -3,11 +3,14 @@
     python live_runner.py dual_mm:DualMM --param min_edge=0.04 --param skew=0.002 \
         --max-pos 30 --max-loss 500 --log-dir logs
 
-Upload this file, guard.py and the strategy file into one folder in the cloud environment. The loop
-does not sleep: it calls the strategy again as soon as the previous call returns. Each pass ends
-with time.sleep(0), which only yields the GIL so optibook's network thread can deliver book
-updates; without it a busy Python loop can delay those updates by up to the 5 ms switch interval.
-Use --tick-ms N to run on a fixed tick grid instead.
+Upload this file, guard.py and the strategy file into one folder in the cloud environment.
+
+Event-driven (default with the real optibook client): the main thread blocks on an Event that
+optibook's network thread sets on every info-feed message (book, order event, trade tick), then
+runs one strategy pass on the latest state. No polling, no sleep; messages that arrive during a pass
+coalesce into the next one. --idle-ms (default 50) wakes it anyway when the market is quiet, so
+timers (hedge waits, pnl checks) still run. Each action logs its reaction time (see guard.py).
+--tick-ms N runs on a fixed tick grid instead; --poll loops continuously (the old behaviour).
 
 The strategy gets position_limit=max_pos if its constructor accepts it, so its own sizing agrees
 with the guard. Stops when the kill switch has finished shutting down (or on Ctrl-C, which runs
@@ -23,9 +26,9 @@ import time
 from optibook.synchronous_client import Exchange
 
 try:
-    from .guard import Guard          # inside the optisim package
+    from .guard import EventFeed, Guard          # inside the optisim package
 except ImportError:
-    from guard import Guard           # flat upload in the cloud
+    from guard import EventFeed, Guard           # flat upload in the cloud
 
 
 def parse_value(v):
@@ -47,7 +50,9 @@ def build(argv=None):
     ap.add_argument("--max-disconnects", type=int, default=2)
     ap.add_argument("--duration-s", type=float, help="stop (with the clean shutdown) after this long")
     ap.add_argument("--log-dir", default="logs")
-    ap.add_argument("--tick-ms", type=float, default=0, help="0 = loop continuously")
+    ap.add_argument("--tick-ms", type=float, default=0, help="fixed tick grid instead of event-driven")
+    ap.add_argument("--poll", action="store_true", help="loop continuously instead of waiting for events")
+    ap.add_argument("--idle-ms", type=float, default=50, help="event mode: wake at least this often")
     a = ap.parse_args(argv)
     mod, cls_name = a.strategy.split(":")
     cls = getattr(importlib.import_module(mod), cls_name)
@@ -61,12 +66,24 @@ def build(argv=None):
     return guard, a
 
 
-def run(exchange, guard, tick_ms=0):
+def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50):
     tick_ns = int(tick_ms * 1e6)
     t = time.time_ns()
+    feed = None
+    if not tick_ns and not poll:
+        feed = EventFeed()
+        if feed.attach(exchange):
+            guard.feed = feed
+        else:
+            feed = None              # no optibook info client (e.g. a sim): fall back to polling
+    print(f"loop: {'event-driven' if feed else f'tick {tick_ms} ms' if tick_ns else 'polling'}", file=sys.stderr)
     try:
         while not guard.stopped:
+            if feed is not None:
+                guard.trigger = feed.wait(idle_ms / 1e3)
             guard.on_tick(exchange)
+            if feed is not None:
+                continue
             if tick_ns:
                 now = time.time_ns()
                 t += tick_ns * ((now - t) // tick_ns + 1)
@@ -92,7 +109,7 @@ def main(argv=None):
     guard, a = build(argv)
     exchange = Exchange()
     exchange.connect()
-    run(exchange, guard, a.tick_ms)
+    run(exchange, guard, a.tick_ms, a.poll, a.idle_ms)
 
 
 if __name__ == "__main__":
