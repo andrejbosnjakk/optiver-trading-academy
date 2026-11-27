@@ -56,7 +56,8 @@ def build(argv=None):
     if "position_limit" in inspect.signature(cls).parameters:
         params.setdefault("position_limit", a.max_pos)
     guard = Guard(cls(**params), max_pos=a.max_pos, max_loss=a.max_loss, max_disconnects=a.max_disconnects,
-                  max_actions_per_s=a.max_actions_per_s, log_dir=a.log_dir, duration_s=a.duration_s)
+                  max_actions_per_s=a.max_actions_per_s, log_dir=a.log_dir, duration_s=a.duration_s,
+                  exchange_factory=Exchange)
     return guard, a
 
 
@@ -73,12 +74,17 @@ def run(exchange, guard, tick_ms=0):
             else:
                 time.sleep(0)
     except KeyboardInterrupt:
-        guard._kill(exchange, "keyboard interrupt")
+        guard._kill(guard.exchange or exchange, "keyboard interrupt")
         while not guard.stopped:
-            guard.on_tick(exchange)
+            guard.on_tick(guard.exchange or exchange)
             time.sleep(0.01)
+    exchange = guard.exchange or exchange   # the guard may have swapped in a fresh client
+    try:
+        positions = exchange.get_positions()
+    except Exception as e:                  # e.g. blacklisted: not connected
+        positions = f"unavailable ({e})"
     print(f"stopped: {guard.kill_reason}; last pnl {guard.last_pnl}, peak {guard.peak_pnl}; "
-          f"positions {exchange.get_positions()}", file=sys.stderr)
+          f"positions {positions}", file=sys.stderr)
 
 
 def main(argv=None):

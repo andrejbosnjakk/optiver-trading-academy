@@ -146,9 +146,24 @@ Full tune window (26 Nov 14:00–18:47, 5 ms) — the 1-hour result did **not** 
 | old engine | 32,084 | 89,967 (55) |
 | new default (no split, calendar + exit on) | 30,101 | 83,455 (51) |
 
-Stock-futures pnl fell from 33.4k to 30.0k (max_pos 30) and from 95.6k to 90.1k (max_pos 100).
-Calendar netting and the ~0-edge exit look neutral over one hour but cost money over 4.8 h; a
-variant with both off (only the safety fixes kept) is being run. Old engine at 1 ms: 33.5k / 94.7k.
+| safety fixes only (calendar off, exit off) | 31,971 | 89,621 (47) |
+
+Stock-futures pnl fell from 33.4k to 30.0k (max_pos 30) and from 95.6k to 90.1k (max_pos 100) with
+calendar netting and the ~0-edge exit on: they look neutral over one hour but cost money over 4.8 h.
+The safety fixes alone (no hedge past the limit, worst-case owed hedges, group-delta reconciliation)
+cost nothing measurable. Old engine at 1 ms: 33.5k / 94.7k.
+
+### Where the delta penalties come from
+All 55 penalties of the old engine on the tune window (max_pos 100) are in **TSLA**. One OB5X future
+needs ~2.17 TSLA as a hedge (weight 2171/1000), so `index_basket` hedges fill TSLA first; TSLA is the
+only instrument in its delta group, nothing offsets it, and sitting at ±100 for 10 s is a penalty
+(10% closed at mid ±2%). Example: buy 33 OB5X_202706_F → sell 73 TSLA → TSLA −100 → penalty 10 s
+later. Fix under test: `delta_limit=95` caps stocks that are alone in their group below the threshold.
+
+### Exit threshold by utilisation (under test)
+`util_exit=True`: a trade that reduces the future position needs `min_edge·(1 − 2|p|/max_pos)` —
+about min_edge when nearly flat, 0 at half full, negative near the limit (pay a little to free
+capacity), capped at |p| so it never flips.
 
 ---
 
@@ -159,12 +174,15 @@ variant with both off (only the safety fixes kept) is being run. Old engine at 1
 * refuses any order whose worst case passes `max_pos` (run the engine's `position_limit` below the
   guard's `max_pos`, e.g. 80 vs 100, so hedges always have room);
 * kill switch: pnl `max_loss` below its peak, or 2 disconnects → cancel all, close group deltas, stop;
+* reconnect with a **fresh `Exchange()`** each time (a dropped client can keep stale state); if the
+  login error mentions a blacklist/ban, stop for good instead of retrying; other failures retry with
+  backoff 1, 2, 4 … 30 s;
 * CSV logs of every action (with round-trip `call_ms`), fill, pnl snapshot and event.
 
 `live/flatten.py` cancels everything and closes all positions.
 
 ```
-python -u live_runner.py fv_engine:FVEngine --param position_limit=80 --max-pos 100 --max-loss 500 --log-dir logs3
+python -u live_runner.py fv_engine:FVEngine --param modules=dual_arb,stock_futures,etf_futures,pcp     --param position_limit=100 --param max_actions_per_s=24 --max-pos 100 --max-actions-per-s 24     --max-loss 1500 --log-dir logs3
 ```
 
 With ~190 futures lots on, pnl at mid can swing several hundred in seconds; a 500 `max_loss` may kill

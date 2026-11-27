@@ -176,8 +176,14 @@ class StockFutures(Module):
     exit_edge instead of min_edge, so capacity is freed as soon as the trade is ~free."""
     name = "stock_futures"
 
-    def __init__(self, min_edge=0.10, exit_edge=0.0, calendar=True, split=False):
+    def __init__(self, min_edge=0.10, exit_edge=0.0, calendar=True, split=False, util_exit=False):
+        """util_exit: a trade that reduces the future position needs only
+        min_edge * (1 - 2|p|/max_pos) (min_edge when nearly flat, 0 at half full, negative near the
+        limit: pay a little to free capacity), capped at |p| so it never flips. Replaces exit_edge."""
         self.min_edge, self.exit_edge, self.calendar, self.split = min_edge, exit_edge, calendar, split
+        self.util_exit = util_exit
+        if util_exit:
+            self.exit_edge = None
 
     def setup(self, defs):
         self.futs = [(n, defs[n].base_instrument_id) for n in defs
@@ -400,7 +406,7 @@ GROUP_MODULES = ("dual_arb", "dual_mm", "stock_futures")   # their hedges live i
 
 class FVEngine:
     def __init__(self, modules=None, position_limit=30, max_actions_per_s=20, hedge_slack=0.05, unwind=1.0,
-                 hedge_wait_ms=200):
+                 hedge_wait_ms=200, delta_limit=95):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}."""
@@ -416,6 +422,8 @@ class FVEngine:
         self.slack = hedge_slack
         self.unwind = unwind
         self.hedge_wait_ns = int(hedge_wait_ms * 1e6)
+        self.delta_limit = delta_limit     # cap on stocks alone in their delta group (TSLA, NVDA, AAPL):
+                                           # |delta| >= 100 for 10 s is a penalty and nothing offsets them
         self._sent = deque()
         self.owed = defaultdict(float)       # instrument -> lots still to trade for hedges (signed)
         self._take_plans = {}                # order id -> (module, plans) for orders whose fills need hedging
@@ -445,6 +453,11 @@ class FVEngine:
                 if len(stocks) + len(futs) > 1:
                     self.groups[b] = (stocks, futs)
         self._stock_leg = {h: b for b, (st, _) in self.groups.items() for h in st}
+        self._solo = {n for n in self.names if _type(self.defs[n]) == "STOCK" and not n.endswith("_DUAL")
+                      and n not in self._stock_leg and n + "_DUAL" not in self.defs}
+
+    def _limit(self, inst):
+        return min(self.max_pos, self.delta_limit) if inst in self._solo else self.max_pos
 
     def _group_delta(self, b, now):
         """Net delta of our own group trades: positions + owed hedges, minus other modules' hedges."""
@@ -546,7 +559,8 @@ class FVEngine:
         quote = self._quotes.get((inst, side))
         open_vol = sum(o.volume for oid, o in self._ex.get_outstanding_orders(inst).items()
                        if o.side == side and oid != quote)
-        return self.max_pos - pos - open_vol if side == "bid" else self.max_pos + pos - open_vol
+        lim = self._limit(inst)
+        return lim - pos - open_vol if side == "bid" else lim + pos - open_vol
 
     def _hedge_price(self, ctx, inst, side):
         q = ctx.best(inst, "ask" if side == "bid" else "bid")
@@ -583,7 +597,8 @@ class FVEngine:
             # never send a hedge past the limit (it would disconnect, and be retried every tick)
             pos = exchange.get_positions().get(inst, 0)
             open_vol = sum(o.volume for o in exchange.get_outstanding_orders(inst).values() if o.side == side)
-            room = (self.max_pos - pos if side == "bid" else self.max_pos + pos) - open_vol
+            lim = self._limit(inst)
+            room = (lim - pos if side == "bid" else lim + pos) - open_vol
             lots = min(abs(lots), max(0, int(room))) * (1 if side == "bid" else -1)
             if lots == 0:
                 continue
@@ -612,6 +627,13 @@ class FVEngine:
         ranked = []
         for o in opps:
             m = mods[o.module]
+            if getattr(m, "util_exit", False):
+                p = self._ex.get_positions().get(o.instrument, 0) * (1 if o.side == "bid" else -1)
+                if p < 0 and o.edge > m.min_edge * (1 - 2 * -p / self.max_pos):
+                    ranked.append((o, -p))   # reducing: utilisation threshold, capped at the position
+                elif p >= 0 and o.edge > self._required_edge(m, o.instrument, o.side):
+                    ranked.append((o, None))
+                continue
             if o.edge > self._required_edge(m, o.instrument, o.side):
                 ranked.append((o, None))
             elif getattr(m, "exit_edge", None) is not None and o.edge > m.exit_edge \

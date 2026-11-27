@@ -67,6 +67,10 @@ class _Csv:
         self._f.close()
 
 
+# words in a failed login's error that mean we are blocked; the exact optibook text is not known
+BLACKLIST_WORDS = ("blacklist", "black list", "banned", "blocked")
+
+
 class SafeExchange:
     """Delegates everything to the real (or sim) exchange; order actions are checked and logged."""
 
@@ -159,8 +163,15 @@ class SafeExchange:
 
 class Guard:
     def __init__(self, strategy, max_pos=30, max_loss=500.0, max_disconnects=2, max_actions_per_s=20,
-                 log_dir="logs", pnl_every_s=1.0, hedge_slack=0.02, duration_s=None, shutdown_timeout_s=10.0):
+                 log_dir="logs", pnl_every_s=1.0, hedge_slack=0.02, duration_s=None, shutdown_timeout_s=10.0,
+                 exchange_factory=None):
+        """exchange_factory: callable returning a new, unconnected Exchange. If given, every reconnect
+        uses a fresh client (a dropped client can keep stale state); if None, the same one reconnects."""
         self.strategy = strategy
+        self.exchange_factory = exchange_factory
+        self.exchange = None            # the client in use (replaced on reconnect)
+        self._next_reconnect_ns = 0
+        self._reconnect_wait_s = 1.0
         self.max_pos = max_pos
         self.max_loss = max_loss
         self.max_disconnects = max_disconnects
@@ -266,12 +277,13 @@ class Guard:
             self.safe = SafeExchange(exchange, self)
             self._start_ns = _clock(exchange)
             self._event(exchange, "start", type(self.strategy).__name__)
+        exchange = self.exchange = self.exchange or exchange
         ex = self.safe
         self._check_connection(exchange)
         if not exchange.is_connected():
-            exchange.connect()
-            self._was_connected = True
-            self._event(exchange, "reconnected")
+            exchange = self._reconnect(exchange)
+            if exchange is None:
+                return
         now = _clock(exchange)
         self._log_fills(exchange)
         self._pnl_check(exchange, now)
@@ -286,6 +298,38 @@ class Guard:
             traceback.print_exc()
             self._kill(exchange, "strategy raised: " + traceback.format_exc(limit=1).strip().splitlines()[-1])
         self._check_connection(exchange)   # a disconnect inside the strategy's calls
+
+    def _reconnect(self, old):
+        """Reconnect with a fresh client. Blacklisted -> stop for good (retrying cannot help and may
+        extend the ban); other failures -> retry with backoff 1, 2, 4 ... 30 s."""
+        now = time.time_ns()
+        if now < self._next_reconnect_ns:
+            return None
+        new = self.exchange_factory() if self.exchange_factory else old
+        try:
+            new.connect()
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            if any(k in msg.lower() for k in BLACKLIST_WORDS):
+                self._event(old, "blacklisted", msg + " -- not retrying")
+                self.kill_reason = self.kill_reason or "blacklisted"
+                self.stopped = True
+                return None
+            self._event(old, "reconnect_failed", f"{msg}; retry in {self._reconnect_wait_s:.0f} s")
+            self._next_reconnect_ns = now + int(self._reconnect_wait_s * 1e9)
+            self._reconnect_wait_s = min(30.0, self._reconnect_wait_s * 2)
+            return None
+        if new is not old:
+            try:
+                old.disconnect()
+            except Exception:
+                pass
+        self.exchange = new
+        self.safe._ex = new
+        self._reconnect_wait_s = 1.0
+        self._was_connected = True
+        self._event(new, "reconnected", "fresh client" if new is not old else "same client")
+        return new
 
     def _pairs(self, ex):
         insts = set(ex.get_positions())
