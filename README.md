@@ -191,6 +191,50 @@ Out of sample (test window 26 Nov 18:47 – 27 Nov 08:30, no retuning), utilisat
 * `util_exit` did **not** hold out of sample at max_pos 30 (−5%, futures pnl 177.7k → 161.7k after
   +10% on the tune window); at max_pos 100 the combination is +2%. It stays an option, off by default.
 
+### Futures market making on comp (27 Nov)
+Data: `comp/` (competition exchange, 27 Nov 08:00–12:53, all instruments; replays start 08:01 because
+there is no history before 08:00). Live module set (dual_arb, stock_futures, etf_futures, pcp),
+position_limit 100.
+
+**Fair value from bot pairs.** The ASML makers quote in pairs of fixed sizes (500 / 625 / 200 lots).
+`FairValue` reads the public per-order feed, takes each pair's mid and uses the median; futures are
+`fair·e^{0.03τ}`, ASML_DUAL uses ASML's fair. It predicts the mid 5 s ahead better than the BBO mid
+(abs. error 0.061 vs 0.071). The futures makers quote about ±0.25 around fair·g, and a 50-lot taker
+trades about 54/min per expiry and 58/min in ASML_DUAL with no markout. That taker flow is what
+`fut_mm` quotes for.
+
+**`fut_mm`** quotes the three ASML futures and ASML_DUAL. The ask is `max(fair+min_edge, best other ask − tick)`,
+the bid mirrors it, size 50, and it requotes when fair moves > 0.03 or we are no longer best.
+
+**Band hedging.** The group delta (ASML + DUAL + Σ e^{rτ}·futures) is left alone until |D| > hi, then
+hedged back to lo, split over ASML / ASML_DUAL by room. Quotes are sized to the room left inside the band.
+
+Full window, 292 min (pnl; penalties / violations; stock_futures fills/min; fut_mm fills/min, edge per lot vs fair, % of time best):
+
+| config | 2 ms | 5 ms | pen/viol | sf fills/min | fut_mm fills/min | edge/lot | % best | hedge lots |
+|---|---|---|---|---|---|---|---|---|
+| old engine | 124,029 | 109,751 | 0/0 | 66 | – | – | – | – |
+| e0.05 band 20/50 | 139,542 | 135,487 | 0/2 | 20 | 152 | 0.139 | 49 | 716k |
+| e0.10 band 20/50 | 161,609 | 155,260 | 0/0 | 23 | 118 | 0.180 | 42 | 603k |
+| e0.15 band 20/50 | 173,133 | 168,477 | 0/0 | 26 | 91 | 0.225 | 35 | 494k |
+| e0.05 band 40/70 | 158,221 | 151,935 | 0/0 | 21 | 157 | 0.139 | 50 | 570k |
+| e0.10 band 40/70 | 177,808 | 172,517 | 0/2 | 24 | 122 | 0.180 | 42 | 486k |
+| **e0.15 band 40/70** | **187,748** | **182,801** | 1/0 | 26 | 93 | 0.224 | 36 | 398k |
+
+* **fut_mm adds +51% at 2 ms and +67% at 5 ms.** It is also less sensitive to latency than the old
+  engine: −5k vs −14k going from 2 to 5 ms.
+* **Wider edge and wider band both help, and the trend has not peaked.** e0.15 / 40-70 is best.
+  Next to try: 0.20 / 0.25 and wider bands.
+* **Hedging costs much of the quoted edge.** fut_mm earns 190–200k of edge vs fair in every config,
+  but the total gain over the old engine is only 15–64k. The cost scales with hedge volume
+  (pnl − Σ module edge: about −70k at 716k hedge lots, −46k at 398k). Each hedge crosses the
+  ASML/ASML_DUAL spread.
+* **fut_mm crowds out stock_futures.** stock_futures drops from 66 to 20–26 fills/min because
+  fut_mm uses the futures capacity.
+* **Time at best:** about 42–58% in the futures, but only 12–34% in ASML_DUAL, which is wider and has more competition.
+* **Sim caveat:** the 50-lot taker is replayed, so other bots that start quoting inside the
+  makers would take part of this flow live. The edge per lot is measured vs fair, not realised.
+
 ---
 
 ## 4. Live
@@ -241,8 +285,9 @@ a healthy run. Pick it consciously.
 * `lean/` 4 instruments; `dump/` all 31 (25 Nov 16:08 – 26 Nov 18:46); `fut/` 26 Nov 14:00 – 27 Nov
   08:30 without the book before 14:00; `combined/` = dump + fut tail (use past 18:46).
 * Tuning window 26 Nov 14:00–18:47; test window 26 Nov 18:47 – 27 Nov 08:30, no retuning.
+* `comp/` competition exchange, 27 Nov 08:00–12:53, all instruments (ASML ≈ 65 vs ≈ 55 in
+  combined, a different instance). Used for all testing from 27 Nov; replays start at 08:01.
 
 ## 6. Next
-Bot-pair fair values per instrument (vs BBO mid, 1 s / 5 s markouts), implied vol from bot mids,
-passive futures market making with requotes on the underlying's fair, event-driven callbacks, and the
-full per-module tune/test report at 1 and 5 ms.
+fut_mm: min_edge 0.20/0.25 and wider bands on comp, cheaper hedges (rest the hedge passively inside
+the band instead of crossing), bot-pair fair values for the other stocks, implied vol from bot mids.
