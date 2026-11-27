@@ -158,12 +158,26 @@ All 55 penalties of the old engine on the tune window (max_pos 100) are in **TSL
 needs ~2.17 TSLA as a hedge (weight 2171/1000), so `index_basket` hedges fill TSLA first; TSLA is the
 only instrument in its delta group, nothing offsets it, and sitting at ±100 for 10 s is a penalty
 (10% closed at mid ±2%). Example: buy 33 OB5X_202706_F → sell 73 TSLA → TSLA −100 → penalty 10 s
-later. Fix under test: `delta_limit=95` caps stocks that are alone in their group below the threshold.
+later. Fix: `delta_limit=95` caps stocks that are alone in their group below the threshold.
 
-### Exit threshold by utilisation (under test)
+### Exit threshold by utilisation
 `util_exit=True`: a trade that reduces the future position needs `min_edge·(1 − 2|p|/max_pos)` —
 about min_edge when nearly flat, 0 at half full, negative near the limit (pay a little to free
 capacity), capped at |p| so it never flips.
+
+Tune window, 5 ms (baseline = safety fixes only):
+
+| variant | max_pos 30 | max_pos 100 (delta penalties) |
+|---|---|---|
+| old engine | 32,084 | 89,967 (55) |
+| safety fixes only | 31,971 | 89,621 (47) |
+| + utilisation exit | **35,327** | **90,557** (46) |
+| + delta_limit 95 | – | 89,104 (**0**) |
+
+The utilisation exit is the first futures change that beats the old engine (+10% at max_pos 30,
+where capacity binds hardest; +1% at 100). A fixed exit at 0 edge recycles capacity too eagerly;
+scaling the threshold with utilisation only gives up edge when capacity is actually scarce.
+The TSLA cap removes every penalty for ~0.5k. Combined, and the out-of-sample test window, are running.
 
 ---
 
