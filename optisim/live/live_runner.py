@@ -23,12 +23,16 @@ import logging
 import sys
 import time
 
-from optibook.synchronous_client import Exchange
 
 try:
     from .guard import EventFeed, Guard          # inside the optisim package
 except ImportError:
     from guard import EventFeed, Guard           # flat upload in the cloud
+
+
+def _exchange_cls():
+    from optibook.synchronous_client import Exchange   # imported here: parse_value works without optibook
+    return Exchange
 
 
 def parse_value(v):
@@ -46,6 +50,8 @@ def build(argv=None):
     ap.add_argument("--param", action="append", default=[], help="strategy kwarg, key=value (repeatable)")
     ap.add_argument("--max-pos", type=int, default=30)
     ap.add_argument("--max-loss", type=float, default=500)
+    ap.add_argument("--loss-avg-s", type=float, default=0,
+                    help="judge max-loss on the average pnl over this many seconds (0: the raw mid pnl)")
     ap.add_argument("--max-actions-per-s", type=int, default=20)
     ap.add_argument("--max-disconnects", type=int, default=2)
     ap.add_argument("--duration-s", type=float, help="stop (with the clean shutdown) after this long")
@@ -62,7 +68,7 @@ def build(argv=None):
         params.setdefault("position_limit", a.max_pos)
     guard = Guard(cls(**params), max_pos=a.max_pos, max_loss=a.max_loss, max_disconnects=a.max_disconnects,
                   max_actions_per_s=a.max_actions_per_s, log_dir=a.log_dir, duration_s=a.duration_s,
-                  exchange_factory=Exchange)
+                  exchange_factory=_exchange_cls(), loss_avg_s=a.loss_avg_s)
     return guard, a
 
 
@@ -107,7 +113,7 @@ def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50):
 def main(argv=None):
     logging.basicConfig(level=logging.INFO)
     guard, a = build(argv)
-    exchange = Exchange()
+    exchange = _exchange_cls()()
     exchange.connect()
     run(exchange, guard, a.tick_ms, a.poll, a.idle_ms)
 
