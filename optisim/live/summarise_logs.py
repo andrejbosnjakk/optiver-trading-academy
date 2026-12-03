@@ -1,0 +1,127 @@
+"""Summarise a live log dir (guard + engine logs), e.g. logs5:
+
+    python summarise_logs.py logs5 [--reversal-s 10]
+
+pnl rate, per-module edge (engine modules.csv: edge vs fair at fill; hedge cost per group), % time best per
+quoted instrument and bandit floors chosen (epochs.csv), react_us / exch_to_send_us percentiles
+(actions.csv), hedge reversal rate (hedges.csv: share of hedges whose direction is opposite to the
+previous hedge in the same group within --reversal-s seconds), the index makers' offset from the
+stock-based fair over time (engine offsets.csv) with its jumps, and the social media posts (social.csv)
+within --news-window-s of each jump.
+"""
+import argparse
+import os
+
+import pandas as pd
+
+
+def read(d, name):
+    p = os.path.join(d, name)
+    return pd.read_csv(p) if os.path.exists(p) and os.path.getsize(p) > 0 else None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("log_dir")
+    ap.add_argument("--reversal-s", type=float, default=10.0)
+    ap.add_argument("--jump", type=float, default=0.2,
+                    help="offset jump: mean of the next W min minus the previous W min (index futures average)")
+    ap.add_argument("--jump-window-min", type=int, default=10,
+                    help="W; the 3 Dec 12:00 move was a staircase over ~12 min, not one step")
+    ap.add_argument("--news-window-s", type=float, default=600.0)
+    a = ap.parse_args(argv)
+    d = a.log_dir
+    pd.set_option("display.width", 200)
+
+    pnl = read(d, "pnl.csv")
+    if pnl is not None and len(pnl) > 1:
+        hours = (pnl.time_ns.iloc[-1] - pnl.time_ns.iloc[0]) / 3.6e12
+        dp = pnl.pnl_mid.iloc[-1] - pnl.pnl_mid.iloc[0]
+        print(f"pnl: {pnl.pnl_mid.iloc[-1]:.0f} at mid (peak {pnl.peak_pnl.max():.0f}), {dp:.0f} over "
+              f"{hours * 60:.1f} min = {dp / hours:.0f}/h")
+
+    mods = read(d, "modules.csv")
+    if mods is not None:
+        last = mods.groupby("key").last()
+        print("\nper module (edge vs fair at fill; hedge_<group>: cost paid vs fair):")
+        print(last[["fills", "lots", "edge", "cost"]].to_string())
+
+    ep = read(d, "epochs.csv")
+    if ep is not None and len(ep):
+        print("\nper quoted instrument (epochs):")
+        g = ep.groupby("instrument")
+        out = pd.DataFrame({"pct_best": g.pct_best.mean().round(1), "fills": g.fills.sum(), "lots": g.lots.sum(),
+                            "edge": g.edge.sum().round(0), "hedge_cost": g.hedge_cost.sum().round(0),
+                            "markout": g.markout.sum().round(0), "reward_per_min": g.reward_per_min.mean().round(1)})
+        print(out.to_string())
+        if ep.level.notna().any():
+            print("\nbandit floors chosen (share of epochs):")
+            print(ep.pivot_table(index="instrument", columns="floor", values="time_ns", aggfunc="count")
+                  .fillna(0).pipe(lambda x: x.div(x.sum(axis=1), axis=0)).round(2).to_string())
+
+    act = read(d, "actions.csv")
+    if act is not None:
+        sent = act[act.success.astype(str) == "True"]
+        print(f"\nactions: {len(sent)} sent, {len(act) - len(sent)} refused/failed")
+        q = [0.5, 0.9, 0.99]
+        for c in ("react_us", "exch_to_send_us", "call_ms"):
+            x = pd.to_numeric(sent[c], errors="coerce").dropna()
+            if len(x):
+                print(f"  {c}: " + ", ".join(f"p{int(p * 100)} {x.quantile(p):.0f}" for p in q))
+
+    h = read(d, "hedges.csv")
+    if h is not None and len(h):
+        h = h.sort_values("time_ns")
+        h["dir"] = h.side.map({"bid": 1, "ask": -1})
+        print(f"\nhedges (reversal = opposite direction within {a.reversal_s:.0f} s of the previous one in the group):")
+        for grp, x in h.groupby(h.group.fillna("")):
+            prev_dir, prev_t = x.dir.shift(), x.time_ns.shift()
+            rev = (x.dir != prev_dir) & prev_dir.notna() & (x.time_ns - prev_t <= a.reversal_s * 1e9)
+            print(f"  {grp or '-'}: {len(x)} hedges, {x.volume.sum()} lots, reversal rate {100 * rev.mean():.1f}%")
+
+    offsets(d, a.jump, a.jump_window_min, a.news_window_s)
+
+
+def offsets(d, thr, w, window_s):
+    """Index makers' pair mid minus the stock-based fair: 10-min means, jumps, social posts around them."""
+    off, soc = read(d, "offsets.csv"), read(d, "social.csv")
+    if soc is not None:
+        soc["t"] = pd.to_datetime(soc.exch_ns.fillna(soc.recv_ns).astype("int64"), utc=True)
+        print(f"\nsocial posts: {len(soc)}")
+    if off is None or not len(off):
+        return
+    off["t"] = pd.to_datetime(off.time_ns, utc=True)
+    m = off.pivot_table(index=off.t.dt.floor("1min"), columns="instrument", values="offset", aggfunc="mean")
+    print("\nindex makers' mid - stock-based fair, 10-min means:")
+    print(m.resample("10min").mean().round(3).to_string())
+    futs = [c for c in m.columns if c != "OB5X_ETF"]
+    if not futs:
+        return
+    x = m[futs].mean(axis=1).asfreq("1min")
+    before = x.rolling(w, min_periods=w // 2).mean().shift(1)            # t-w .. t-1
+    after = x[::-1].rolling(w, min_periods=w // 2).mean()[::-1]          # t .. t+w-1
+    step = (after - before).dropna()
+    jumps = []
+    for t, v in step.abs().sort_values(ascending=False).items():
+        if v < thr:
+            break
+        if all(abs((t - j).total_seconds()) > 2 * w * 60 for j, _ in jumps):
+            jumps.append((t, step[t]))
+    print(f"\noffset jumps (index futures average, |step| >= {thr}):" + ("" if jumps else " none"))
+    for t, v in sorted(jumps):
+        print(f"  {t:%Y-%m-%d %H:%M} UTC  step {v:+.2f}")
+        if soc is not None:
+            near = soc[(soc.t - t).abs() <= pd.Timedelta(seconds=window_s)]
+            for _, r in near.iterrows():
+                print(f"     {r.t:%H:%M:%S} ({(r.t - t).total_seconds():+.0f} s): {str(r.post).replace(chr(10), ' / ')[:160]}")
+            if near.empty:
+                print(f"     no social post within {window_s:.0f} s")
+    if soc is not None and len(soc):   # the other direction: does the offset move after each post?
+        print("\nper social post: index futures offset, mean of the 5 min before vs the 10 min after")
+        for _, r in soc.sort_values("t").iterrows():
+            b, a = x[r.t - pd.Timedelta(minutes=5):r.t].mean(), x[r.t:r.t + pd.Timedelta(minutes=10)].mean()
+            print(f"  {r.t:%Y-%m-%d %H:%M:%S}  {b:+.2f} -> {a:+.2f} ({a - b:+.2f})  {str(r.post).replace(chr(10), ' / ')[:120]}")
+
+
+if __name__ == "__main__":
+    main()

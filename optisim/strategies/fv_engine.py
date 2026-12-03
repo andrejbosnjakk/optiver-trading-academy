@@ -422,102 +422,478 @@ class SmallMM(Module):
 # =========================================================================================
 # Fair value from the bots' quote pairs
 # =========================================================================================
-BOT_SIZES = {"ASML": (500, 625, 200)}   # limit-order bot sizes per stock (comp exchange, 27 Nov)
+BOT_SIZES = {s: (500, 625, 200) for s in ("ASML", "AAPL", "NVDA", "SAP", "TSLA")}   # limit-order bot sizes
+                                                    # per stock (comp exchange 27 Nov, comp2 3 Dec)
 
 
 class FairValue:
     """fair(X) = median of the latest bid/ask pair mids of X's limit-order bots, recognised by size in the
     public per-order feed (exchange._i.poll_new_orders, live and in the sim); the book mid otherwise.
     X_DUAL -> fair(X); futures on X -> fair(X) * exp(r * tau).
-    Comp 27 Nov: predicts the fair 5 s ahead better than the bots' BBO mid (mean error 0.061 vs 0.071)."""
+    OB5X: index X = sum(w_i * fair(S_i)) (w = weight / divisor); ETF -> cash + mult * X; index future -> X * exp(r tau).
+    Comp 27 Nov: predicts the fair 5 s ahead better than the bots' BBO mid (mean error 0.061 vs 0.071).
+    Comp2: the ETF / OB5X futures makers quote around this X plus their own mean-reverting noise
+    (ETF: sd 0.14, autocorrelation 0.6 at 10 s, 0.14 at 60 s)."""
 
-    def __init__(self, sizes=None):
+    def __init__(self, sizes=None, idx_offset_hl=None, idx_inv_skew=None):
+        """idx_offset_hl: half-life (s) of an EWMA of (index makers' pair mid - stock-based fair), added to the
+        ETF / index future quoting fair (__call__ with quote=True): None = stock-based only; 0 = the makers' pair mid.
+        Comp2: the ETF offset is a constant ~-0.09 plus noise that decorrelates in ~20 s; the futures' offset
+        drifts for hours (03: +0.15 at 04:00 -> -0.8 at 15:00; autocorrelation 0.71 at 30 min).
+        idx_inv_skew: (own, others) quote shift per lot of the index futures makers' inventory (100/150-lot
+        orders, reconstructed from the feed: own expiry, the other expiries). The offset becomes
+        EWMA(raw offset - skew) + skew now, so a maker fill moves the fair at once; the unknown starting
+        inventory ends up in the EWMA. Comp2 (fit before 10:00): -0.067 / -0.046 per 100 lots; the makers'
+        offset 5 s ahead is predicted 13% better after 10:00 (mean error 0.138 -> 0.120). None = off.
+        (No such relationship in the ASML futures: R^2 ~0.1, unstable signs.)"""
+        self.inv_skew = None if idx_inv_skew is None else tuple(idx_inv_skew)
+        self.maker_inv = defaultdict(float)   # index future -> makers' signed fills since we started
+        self._mk = {}                         # maker order id -> (instrument, side, remaining)
         self.sizes = BOT_SIZES if sizes is None else sizes
         self.last = {}      # (X, size, side) -> latest price
+        self.w = {}         # index weights per unit (weight / divisor)
+        self._cache = {}    # per pass: stock -> fair, INDEX -> X
+        self.offset_hl = idx_offset_hl
+        self.off = {}       # index instrument -> (offset, last update ns)
+
+    def setup(self, defs, stocks, weights=None):
+        """stocks: the stocks whose fair is needed (only their feeds are polled).
+        weights: raw OB5X weights (as get_instruments gives them, e.g. ASML 933.3) overriding defs."""
+        self.sizes = {s: v for s, v in self.sizes.items() if s in stocks}
+        if self.offset_hl is not None and INDEX in stocks:   # index makers: ETF 500/750, futures 100/150
+            for n, d in defs.items():
+                if _type(d) == "INDEX_TRACKING_ETF":
+                    self.sizes[n] = (500, 750)
+                elif _type(d) == "INDEX_FUTURE":
+                    self.sizes[n] = (100, 150)
+        idx = next((d for d in defs.values() if getattr(d, "index_constituents", None)), None)
+        self.w = _index_weights(defs)
+        if weights and idx is not None:
+            self.w = {k: v / (idx.index_divisor or 1000.0) for k, v in weights.items()}
+        etf = next((d for d in defs.values() if _type(d) == "INDEX_TRACKING_ETF"), None)
+        self.cash, self.mult = (etf.etf_cash_comp, etf.etf_multiplier) if etf else (0.0, 1.0)
 
     def update(self, exchange):
+        self._cache = {}
         feed = getattr(exchange, "_i", None)
         if feed is None or not hasattr(feed, "poll_new_orders"):
             return
         for x, sizes in self.sizes.items():
+            track = self.inv_skew is not None and sizes == (100, 150)     # index futures makers
             for o in feed.poll_new_orders(x):
                 if o.action == "new" and o.order_type == "limit" and o.volume in sizes:
                     self.last[(x, o.volume, o.side)] = o.price
+                    if track:
+                        self._mk[o.order_id] = (x, o.side, o.volume)
+                elif track and o.order_id in self._mk:
+                    inst, side, rem = self._mk[o.order_id]
+                    if o.action in ("partialFill", "fill") and rem > o.volume:
+                        self.maker_inv[inst] += (rem - o.volume) * (1 if side == "bid" else -1)
+                    if o.action in ("fill", "cancelled") or o.volume <= 0:
+                        del self._mk[o.order_id]
+                    else:
+                        self._mk[o.order_id] = (inst, side, o.volume)
+
+    def inv_shift(self, iid):
+        """Predicted makers' quote shift from their inventory (0 without idx_inv_skew or for the ETF)."""
+        if self.inv_skew is None or self.sizes.get(iid) != (100, 150):
+            return 0.0
+        own = self.maker_inv[iid]
+        return self.inv_skew[0] * own + self.inv_skew[1] * (sum(self.maker_inv.values()) - own)
 
     def stock(self, x, ctx):
+        if x in self._cache:
+            return self._cache[x]
         mids = [(self.last[(x, v, "bid")] + self.last[(x, v, "ask")]) / 2 for v in self.sizes.get(x, ())
                 if (x, v, "bid") in self.last and (x, v, "ask") in self.last]
-        return statistics.median(mids) if mids else ctx.mid(x)
+        f = self._cache[x] = statistics.median(mids) if mids else ctx.mid(x)
+        return f
 
-    def __call__(self, iid, ctx):
+    def index(self, ctx):
+        if INDEX not in self._cache:
+            parts = [self.stock(s, ctx) for s in self.w]
+            self._cache[INDEX] = None if not parts or None in parts else sum(
+                w * p for w, p in zip(self.w.values(), parts))
+        return self._cache[INDEX]
+
+    def maker_mid(self, iid):
+        """Median of the index makers' latest pair mids (polled only when offset_hl is set), else None."""
+        mids = [(self.last[(iid, v, "bid")] + self.last[(iid, v, "ask")]) / 2 for v in self.sizes.get(iid, ())
+                if (iid, v, "bid") in self.last and (iid, v, "ask") in self.last]
+        return statistics.median(mids) if mids else None
+
+    def _offset(self, iid, base, ctx):
+        """EWMA (half-life offset_hl) of the makers' pair mid minus the stock-based fair; updated at most once per pass."""
+        key = ("off", iid)
+        if key in self._cache:
+            return self._cache[key]
+        mm = self.maker_mid(iid)
+        off, t0 = self.off.get(iid, (None, None))
+        shift = self.inv_shift(iid)
+        if mm is not None:
+            raw = mm - base - shift              # the EWMA tracks what inventory does not explain
+            if off is None or self.offset_hl <= 0:
+                off = raw
+            else:
+                a = 1.0 - 0.5 ** (max(0, ctx.now - t0) / 1e9 / self.offset_hl)
+                off += a * (raw - off)
+            self.off[iid] = (off, ctx.now)
+        self._cache[key] = (off or 0.0) + shift
+        return self._cache[key]
+
+    def __call__(self, iid, ctx, quote=False):
+        """quote=True: the quoting fair (index instruments + the makers' offset, idx_mm only); otherwise
+        the stock-based fair (taking modules and their accounting see any real gap to the makers)."""
         d = ctx.defs[iid]
         t = _type(d)
         if t == "STOCK_FUTURE":
             s = self.stock(d.base_instrument_id, ctx)
             return None if s is None else s * math.exp(R * ctx.tau(iid))
+        if t in ("INDEX_TRACKING_ETF", "INDEX_FUTURE"):
+            x = self.index(ctx)
+            if x is None:
+                return None
+            base = self.cash + self.mult * x if t == "INDEX_TRACKING_ETF" else x * math.exp(R * ctx.tau(iid))
+            return base if self.offset_hl is None or not quote else base + self._offset(iid, base, ctx)
         if iid.endswith("_DUAL"):
             return self.stock(iid[:-5], ctx)
         return self.stock(iid, ctx)
 
 
-class FutMM(Module):
-    """Passive quotes in each future on X and in X_DUAL, around fair = FairValue.
-    ask = max(fair + min_edge, best other ask - tick), bid symmetric, size 50. A quote is kept until fair
-    moves more than `requote` from where it was set or it is no longer the best price; then it is reset.
-    Fills are not hedged one by one: they go into the X group delta, which the engine's band hedges.
+class _CompMM(Module):
+    """Passive quotes, competitor-relative: ask = best other ask - tick, but never closer to fair than
+    floor[inst] (and never through fair); bid symmetric. Fills are not hedged one by one: they go into
+    the group delta, which the engine's band hedges. floor[inst] is fixed or set by the engine's bandit.
+    skew: all quotes move by skew * group delta * delta per lot (long -> asks more aggressive, bids less),
+    so the taker flow rebalances the group.
+    A quote is replaced when the target price changes, except when only the floor moved it back (fair
+    moved) by no more than `requote` and it is still the best price.
+    Time at best is accumulated per (inst, side, UTC hour) in best_ns, total time per hour in elapsed_ns."""
+
+    def __init__(self, size, requote, skew):
+        self.size, self.requote, self.skew = size, requote, skew
+        self.floor = {}
+        self.best_ns = defaultdict(int)
+        self.elapsed_ns = defaultdict(int)
+        self._last_ns = None
+
+    def _account(self, ctx):
+        """Time-weighted 'our quote is the best price' since the previous pass."""
+        if self._last_ns is not None:
+            dt = ctx.now - self._last_ns
+            hour = (ctx.now // 3_600_000_000_000) % 24
+            self.elapsed_ns[hour] += dt
+            for inst in self.insts:
+                for o in ctx.orders.get(inst, {}).values():
+                    top = ctx.best(inst, o.side)
+                    if top and abs(top[0] - o.price) < 1e-9:
+                        self.best_ns[(inst, o.side, hour)] += dt
+        self._last_ns = ctx.now
+
+    def _track(self, ctx, inst, side, fair, cur, other):
+        """Competitor-relative target price for one side."""
+        t = ctx.tick(inst)
+        sgn = 1 if side == "ask" else -1
+        ref = fair - self.skew * ctx.gdelta(inst) * ctx.w(inst)
+        if side == "ask":
+            fl = max(round_to_tick(ref + self.floor[inst], t, True), round_to_tick(fair, t, True))
+            target = fl if other is None else max(fl, round_to_tick(other[0] - t, t, True))
+        else:
+            fl = min(round_to_tick(ref - self.floor[inst], t, False), round_to_tick(fair, t, False))
+            target = fl if other is None else min(fl, round_to_tick(other[0] + t, t, False))
+        if cur is not None and abs(cur.price - target) > 1e-9:
+            floor_bound = abs(target - fl) < 1e-9
+            more_aggressive = sgn * (target - cur.price) > 0          # cur is inside the target
+            still_best = other is None or sgn * (other[0] - cur.price) > -1e-9
+            if floor_bound and more_aggressive and still_best \
+                    and sgn * (cur.price - ref) >= self.floor[inst] - self.requote - 1e-9:
+                return cur.price
+        return target
+
+    def opportunities(self, ctx):
+        self._account(ctx)
+        out = []
+        for inst in self.insts:
+            fair = ctx.fv(inst)
+            if fair is None:
+                continue
+            mine = {o.side: o for o in ctx.orders.get(inst, {}).values()}
+            for side, sgn in (("bid", -1), ("ask", 1)):
+                other = ctx.best(inst, side, exclude_own=True)
+                px = self._price(ctx, inst, side, fair, mine.get(side), other)
+                out.append(Opp(self.name, inst, side, px, self.size, sgn * (px - fair), [], "quote", band=True))
+        return out
+
+    def _price(self, ctx, inst, side, fair, cur, other):
+        return self._track(ctx, inst, side, fair, cur, other)
+
+
+class FutMM(_CompMM):
+    """Passive quotes in each future on X and in X_DUAL, around fair = FairValue, size 50.
+    track=False (the 27 Nov version): ask = max(fair + min_edge, best other ask - tick), bid symmetric; a
+    quote is kept until fair moves more than `requote` from where it was set or it is no longer the best
+    price (so it does not step back when a competitor does).
+    track=True: competitor-relative (see _CompMM), floors min_edge (futures) and dual_edge (X_DUAL).
     Target: the uninformed 50-lot IOC taker (~54/min per expiry, ~58/min in X_DUAL; ~38% would trade at
     fair+0.2, ~32% at fair+0.5, zero markout)."""
     name = "fut_mm"
+    group_kind = "stock"
 
-    def __init__(self, base="ASML", min_edge=0.10, size=50, requote=0.03):
-        self.base, self.min_edge, self.size, self.requote = base, min_edge, size, requote
-        self._set_fair = {}            # (inst, side) -> fair when the quote was set
-        self.best_ticks = defaultdict(int)
-        self.ticks = 0
+    def __init__(self, base="ASML", min_edge=0.10, size=50, requote=0.03, track=False, dual_edge=None, skew=0.0):
+        super().__init__(size, requote, skew)
+        self.base, self.min_edge, self.track = base, min_edge, track
+        self.dual_edge = min_edge if dual_edge is None else dual_edge
+        self._set_fair = {}            # (inst, side) -> fair when the quote was set (track=False)
 
     def setup(self, defs):
         futs = sorted(n for n in defs if _type(defs[n]) == "STOCK_FUTURE" and defs[n].base_instrument_id == self.base)
         self.insts = futs + ([self.base + "_DUAL"] if self.base + "_DUAL" in defs else [])
         self.inputs = self.insts + [self.base]
+        self.floor = {i: self.dual_edge if i.endswith("_DUAL") else self.min_edge for i in self.insts}
 
-    def opportunities(self, ctx):
-        out = []
-        self.ticks += 1
-        for inst in self.insts:
-            fair = ctx.fv(inst)
-            if fair is None:
-                continue
-            t = ctx.tick(inst)
-            mine = {o.side: o for o in ctx.orders.get(inst, {}).values()}
-            for side, sgn in (("bid", -1), ("ask", 1)):
-                other = ctx.best(inst, side, exclude_own=True)
-                cur = mine.get(side)
-                if cur is not None:
-                    top = ctx.best(inst, side)
-                    if top and abs(top[0] - cur.price) < 1e-9:
-                        self.best_ticks[(inst, side)] += 1
-                keep = False
-                f0 = self._set_fair.get((inst, side))
-                if cur is not None and f0 is not None and abs(fair - f0) <= self.requote:
-                    still_best = other is None or (cur.price <= other[0] + 1e-9 if side == "ask"
-                                                   else cur.price >= other[0] - 1e-9)
-                    keep = still_best
-                if keep:
-                    px = cur.price
-                else:
-                    if side == "ask":
-                        px = fair + self.min_edge if other is None else max(fair + self.min_edge, other[0] - t)
-                        px = round_to_tick(px, t, True)
-                    else:
-                        px = fair - self.min_edge if other is None else min(fair - self.min_edge, other[0] + t)
-                        px = round_to_tick(px, t, False)
-                    self._set_fair[(inst, side)] = fair
-                out.append(Opp(self.name, inst, side, px, self.size, sgn * (px - fair), [], "quote", band=True))
-        return out
+    def _price(self, ctx, inst, side, fair, cur, other):
+        if self.track:
+            return self._track(ctx, inst, side, fair, cur, other)
+        t = ctx.tick(inst)
+        f0 = self._set_fair.get((inst, side))
+        if cur is not None and f0 is not None and abs(fair - f0) <= self.requote:
+            still_best = other is None or (cur.price <= other[0] + 1e-9 if side == "ask"
+                                           else cur.price >= other[0] - 1e-9)
+            if still_best:
+                return cur.price
+        e = self.floor[inst]
+        if side == "ask":
+            px = round_to_tick(fair + e if other is None else max(fair + e, other[0] - t), t, True)
+        else:
+            px = round_to_tick(fair - e if other is None else min(fair - e, other[0] + t), t, False)
+        self._set_fair[(inst, side)] = fair
+        return px
+
+
+class IdxMM(_CompMM):
+    """Passive competitor-relative quotes (see _CompMM) in OB5X_ETF and the OB5X futures.
+    Fair from the five stocks' bot pairs: X = sum(w_i S_i) / divisor, ETF = cash + mult * X, future = X e^{r tau}.
+    Size = all the room left (position limit, band room). Hedged only inside the OB5X group (the engine's
+    band: ETF vs index futures, by room); never in the stocks.
+    Target: 500-lot IOCs in the ETF (~57/min) and 50-lot IOCs in each future (~52/min), zero markout."""
+    name = "idx_mm"
+    group_kind = "index"
+
+    def __init__(self, etf_edge=0.05, fut_edge=0.15, size=1000, requote=0.03, skew=0.0):
+        super().__init__(size, requote, skew)
+        self.etf_edge, self.fut_edge = etf_edge, fut_edge
+
+    def setup(self, defs):
+        etf = [n for n in defs if _type(defs[n]) == "INDEX_TRACKING_ETF"]
+        futs = sorted(n for n in defs if _type(defs[n]) == "INDEX_FUTURE")
+        self.insts = etf + futs
+        self.inputs = self.insts + sorted(k for k in _index_weights(defs) if k in defs)
+        self.floor = {i: self.etf_edge if i in etf else self.fut_edge for i in self.insts}
 
 
 MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, SmallMM,
-                               FutMM)}
+                               FutMM, IdxMM)}
+
+# Bandit floor levels per quoted instrument kind (both sides share one bandit)
+BANDIT_LEVELS = {"STOCK_FUTURE": (0.10, 0.15, 0.20, 0.25, 0.30), "DUAL": (0.04, 0.06, 0.08, 0.10),
+                 "INDEX_TRACKING_ETF": (0.03, 0.05, 0.07, 0.09), "INDEX_FUTURE": (0.10, 0.15, 0.20, 0.25)}
+
+
+class FloorBandit:
+    """Discounted Gaussian Thompson sampling over floor levels (arms) for one instrument.
+    Every scored epoch all arms' statistics decay by 0.5^(1/half_life), then the played arm adds its reward.
+    Posterior per arm: one pseudo-observation at the pooled mean; variance = pooled reward variance / (n + 1).
+    choose(): at most one level from the current one, never below min_i (moves up one level at a time when
+    below it); explore=False takes the posterior mean instead of a sample."""
+
+    def __init__(self, levels, start=None, half_life=10.0, seed=0):
+        import random
+        self.levels = tuple(levels)
+        self.i = len(levels) // 2 if start is None else start
+        self.g = 0.5 ** (1.0 / half_life)
+        k = len(levels)
+        self.n, self.s, self.ss = [0.0] * k, [0.0] * k, [0.0] * k
+        self.rng = random.Random(seed)
+
+    def update(self, i, r):
+        for a in range(len(self.levels)):
+            self.n[a] *= self.g
+            self.s[a] *= self.g
+            self.ss[a] *= self.g
+        self.n[i] += 1
+        self.s[i] += r
+        self.ss[i] += r * r
+
+    def choose(self, min_i=0, explore=True):
+        k = len(self.levels)
+        if self.i < min_i:
+            self.i += 1
+            return self.i
+        cand = [a for a in (self.i - 1, self.i, self.i + 1) if min_i <= a < k]
+        tot = sum(self.n)
+        m0 = sum(self.s) / tot if tot > 0 else 0.0
+        var = max(sum(self.ss) / tot - m0 * m0, 1e-9) if tot > 1 else 1e6
+        best, best_v = self.i, None
+        for a in cand:
+            mean = (self.s[a] + m0) / (self.n[a] + 1)
+            v = self.rng.gauss(mean, math.sqrt(var / (self.n[a] + 1))) if explore else mean
+            if best_v is None or v > best_v or (v == best_v and a == self.i):
+                best, best_v = a, v
+        self.i = best
+        return best
+
+
+class FloorControl:
+    """Epoch accounting for the quoted instruments and, with bandit=True, the floor bandits. Slow path only:
+    the quoting code just reads module.floor[inst].
+
+    Per epoch (epoch_s) and instrument: fills, lots, edge = sum((fair - price) * q) at fill, 5 s markout
+    = sum((fair 5 s later - fair at fill) * q), hedge cost = delta lots of the fills * measured cost per
+    hedged delta lot * hedged fraction (group band-hedge delta / group quote-fill delta), both discounted
+    with the bandit's half-life. reward = (edge + markout - hedge cost) per minute. An epoch is scored
+    markout_s after it ends. Rows go to .log (and epochs.csv in log_dir).
+    Floor guardrail: never below the expected hedge cost per filled lot (cost per hedged lot * hedged
+    fraction * delta per lot): with band-room sizing only a small part of the fills is ever hedged."""
+
+    COLS = ["time_ns", "time_utc", "instrument", "level", "floor", "fills", "lots", "edge", "hedge_cost",
+            "markout", "reward_per_min", "pct_best", "position", "explore"]
+
+    def __init__(self, eng, modules, bandit=False, fixed_level=None, epoch_s=30.0, markout_s=5.0,
+                 half_life=10.0, log_dir=None):
+        self.eng, self.bandit_on = eng, bandit
+        self.epoch_ns, self.markout_ns = int(epoch_s * 1e9), int(markout_s * 1e9)
+        self.g = 0.5 ** (1.0 / half_life)
+        self.mod = {i: m for m in modules for i in m.insts}
+        self.bandits = {}
+        for i, m in self.mod.items():
+            t = _type(eng.defs[i])
+            levels = BANDIT_LEVELS["DUAL" if i.endswith("_DUAL") else t]
+            if fixed_level is not None:
+                m.floor[i] = levels[min(fixed_level, len(levels) - 1)]
+            if bandit:
+                self.bandits[i] = FloorBandit(levels, seed=hash(i) % 1000)
+                m.floor[i] = levels[self.bandits[i].i]
+        self.cost = defaultdict(float)       # group -> discounted hedge cost
+        self.hedged = defaultdict(float)     # group -> discounted hedged delta lots (all hedges)
+        self.band = defaultdict(float)       # group -> discounted band-hedge delta lots
+        self.filled = defaultdict(float)     # group -> discounted quote-fill delta lots
+        self._ep = defaultdict(float)        # current-epoch group sums: (group, key) -> value
+        self._explore = {}
+        self.cur = None                      # current epoch: {inst: record}
+        self.end = None
+        self.awaiting = deque()              # (end ns, records)
+        self.pending = deque()               # (t, inst, q, fair at fill, record) waiting for the markout
+        self.log = []
+        self._csv = None
+        if log_dir:
+            import csv
+            import os
+            os.makedirs(log_dir, exist_ok=True)
+            path = os.path.join(log_dir, "epochs.csv")
+            new = not os.path.exists(path)
+            self._f = open(path, "a", newline="", buffering=1)
+            self._csv = csv.writer(self._f)
+            if new:
+                self._csv.writerow(self.COLS)
+
+    def _new_epoch(self, now):
+        self.end = now + self.epoch_ns
+        self.cur = {i: dict(level=self.bandits[i].i if i in self.bandits else None, floor=m.floor[i], fills=0,
+                            lots=0, edge=0.0, dlots=0.0, markout=0.0, best0=self._best(i), start=now,
+                            explore=self._explore.get(i))
+                    for i, m in self.mod.items()}
+
+    def _best(self, inst):
+        """(time at best summed over both sides, elapsed) so far, for the epoch's % best."""
+        m = self.mod[inst]
+        return (sum(v for (i, _, _), v in m.best_ns.items() if i == inst), sum(m.elapsed_ns.values()))
+
+    def cost_per_dlot(self, group):
+        return self.cost[group] / self.hedged[group] if self.hedged[group] > 0 else 0.0
+
+    def hedged_frac(self, group):
+        return min(1.0, self.band[group] / self.filled[group]) if self.filled[group] > 0 else 1.0
+
+    # ---- events from the engine (fast path: only appends) ----
+    def on_quote_fill(self, now, inst, q, price, fair, w):
+        if self.cur is None or inst not in self.cur:
+            return
+        r = self.cur[inst]
+        r["fills"] += 1
+        r["lots"] += abs(q)
+        r["edge"] += (fair - price) * q
+        r["dlots"] += abs(q) * w
+        self._ep[(self.eng._grp_of.get(inst), "filled")] += abs(q) * w
+        self.pending.append((now, inst, q, fair, r))
+
+    def on_hedge_fill(self, group, cost, dlots):
+        self._ep[(group, "cost")] += cost
+        self._ep[(group, "hedged")] += dlots
+
+    def on_band(self, group, dlots):
+        self._ep[(group, "band")] += dlots
+
+    # ---- slow path ----
+    def slow(self, now, ctx):
+        while self.pending and self.pending[0][0] + self.markout_ns <= now:
+            _, inst, q, f0, r = self.pending.popleft()
+            f = self.eng.fair(inst, ctx, quote=True)
+            if f is not None:
+                r["markout"] += (f - f0) * q
+        if self.cur is None:
+            self._new_epoch(now)
+            return
+        if now >= self.end:
+            for d in (self.cost, self.hedged, self.band, self.filled):
+                for grp in d:
+                    d[grp] *= self.g
+            for (grp, key), v in self._ep.items():
+                getattr(self, key)[grp] += v
+            self._ep = defaultdict(float)
+            closed = self.cur
+            for i, r in closed.items():
+                b1 = self._best(i)
+                r["pct_best"] = 100.0 * (b1[0] - r["best0"][0]) / (2 * (b1[1] - r["best0"][1])) if b1[1] > r["best0"][1] else None
+            self.awaiting.append((self.end, closed))
+            self._choose(now)
+            self._new_epoch(now)
+        while self.awaiting and self.awaiting[0][0] + self.markout_ns <= now:
+            self._score(*self.awaiting.popleft())
+
+    def _choose(self, now):
+        if not self.bandits:
+            return
+        pos = self.eng._positions()
+        for i, b in self.bandits.items():
+            grp = self.eng._grp_of.get(i)
+            # expected hedge cost per filled lot of this instrument (the same estimate the reward uses)
+            hc = self.cost_per_dlot(grp) * self.hedged_frac(grp) * self.eng._w(i, now)
+            min_i = next((k for k, lv in enumerate(b.levels) if lv >= hc - 1e-12), len(b.levels) - 1)
+            explore = abs(pos.get(i, 0)) <= 0.8 * self.eng.max_pos
+            b.choose(min_i, explore)
+            self.mod[i].floor[i] = b.levels[b.i]
+            self._explore[i] = explore
+
+    def _score(self, end, recs):
+        pos = self.eng._positions()
+        for i, r in recs.items():
+            grp = self.eng._grp_of.get(i)
+            hedge = r["dlots"] * self.cost_per_dlot(grp) * self.hedged_frac(grp)
+            mins = (end - r["start"]) / 60e9
+            reward = (r["edge"] + r["markout"] - hedge) / mins if mins > 0 else 0.0
+            if i in self.bandits and r["level"] is not None:
+                self.bandits[i].update(r["level"], reward)
+            row = [end, _utc_str(end), i, r["level"], r["floor"], r["fills"], r["lots"], round(r["edge"], 4),
+                   round(hedge, 4), round(r["markout"], 4), round(reward, 4),
+                   None if r.get("pct_best") is None else round(r["pct_best"], 1), pos.get(i, 0), r.get("explore")]
+            self.log.append(row)
+            if self._csv is not None:
+                self._csv.writerow(row)
+
+
+def _utc_str(ns):
+    from datetime import datetime
+    return datetime.fromtimestamp(ns / 1e9, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 # =========================================================================================
@@ -533,23 +909,65 @@ DEFAULT_MODULES = {
     "etf_futures": dict(min_edge=0.05),
     "index_basket": dict(min_edge=0.20),
     "pcp": dict(min_edge=0.20),
+    "fut_mm": dict(min_edge=0.15, dual_edge=0.06, track=True, skew=0.002),
+    "idx_mm": dict(etf_edge=0.05, fut_edge=0.15, skew=0.002),
 }
-DEFAULT_ON = ("dual_arb", "stock_futures", "etf_futures", "index_basket", "pcp")
+# index_basket is off: on comp2 the OB5X futures sit 0.2-0.8 from the stock-based fair for hours (the
+# makers' offset does not close within minutes), so it would keep trading the same persistent gap
+DEFAULT_ON = ("dual_arb", "stock_futures", "etf_futures", "pcp")
+MM_MODULES = ("fut_mm", "idx_mm")
 GROUP_MODULES = ("dual_arb", "dual_mm", "stock_futures", "fut_mm")   # their hedges live in the X/X_DUAL/X futures group
+
+
+def _pair(v):
+    """(lo, hi) from a tuple/list or a 'lo,hi' string (live runner --param); None stays None."""
+    if v is None or v == "" or v is False:
+        return None
+    if isinstance(v, str):
+        v = [float(x) for x in v.split(",")]
+    return tuple(v)
 
 
 class FVEngine:
     def __init__(self, modules=None, position_limit=30, max_actions_per_s=20, hedge_slack=0.05, unwind=1.0,
-                 hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None):
+                 hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None, idx_band=None, skew=None,
+                 bandit=False, fixed_level=None, epoch_s=30.0, index_weights=None, log_dir=None,
+                 keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
         band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
         is left alone while |delta| <= hi; beyond it, it is hedged back to lo, spread over X / X_DUAL by
         their room. Without a band every residual >= 1 lot is hedged (per-fill hedges + reconciliation).
-        fair_sizes: {stock: bot sizes} for FairValue (default BOT_SIZES)."""
-        self.band = tuple(band) if band else None
-        self.fair = FairValue(fair_sizes)
+        idx_band: the same for the OB5X group (0.25 * ETF + futures * exp(r tau)), hedged in the ETF and
+        the index futures by their delta room; default = band, else (40, 70). Needed by idx_mm.
+        fair_sizes: {stock: bot sizes} for FairValue (default BOT_SIZES).
+        skew: overrides the skew of fut_mm / idx_mm (quote shift per lot of group delta; 0 = off).
+        bandit: floors of fut_mm / idx_mm chosen per instrument by a FloorBandit (see FloorControl);
+        fixed_level k: every floor at level k of BANDIT_LEVELS instead (bandit off).
+        index_weights: raw OB5X weights overriding get_instruments (the sim has only estimates).
+        log_dir: write epochs.csv (per epoch per quoted instrument), hedges.csv (every hedge sent),
+        modules.csv (cumulative per-module stats, every epoch) and offsets.csv (index makers' pair mid vs the
+        stock-based fair, every second; with idx_mm and idx_offset_hl set) there.
+        keep_fill_log: keep every own fill with its fair in .fill_log (analysis; off live).
+        idx_offset_hl: see FairValue (None: ETF / index futures fair from the stocks only; on comp2 that fair
+        sits 0.3-0.5 from the index makers for minutes, the quotes go one-sided and hedging costs more than the edge).
+        idx_inv_skew: (own, others) per 100 lots, or an 'own,others' string, e.g. '-0.067,-0.046' (see
+        FairValue; needs idx_offset_hl). None = off.
+        idx_room: 'hedge' = OB5X quotes may fill up to band hi plus the hedge legs' room (like the X group);
+        'band' = only up to band hi, each quote on its own (the flow rebalances; IOC hedges on overshoot)."""
+        self.band = _pair(band)
+        self.idx_band = _pair(idx_band) or self.band or (40.0, 70.0)
+        self.skew = skew
+        self.bandit, self.fixed_level, self.epoch_s = bandit, fixed_level, epoch_s
+        self.index_weights = index_weights
+        self.log_dir = log_dir
+        self.fill_log = [] if keep_fill_log else None
+        self.ctl = None
+        self._hedge_csv = self._mod_csv = self._off_csv = None
+        self.idx_room = idx_room
+        inv = _pair(idx_inv_skew)
+        self.fair = FairValue(fair_sizes, idx_offset_hl, None if inv is None else (inv[0] / 100, inv[1] / 100))
         self._ctx = None
         self._pc = None
         if modules is None:
@@ -594,49 +1012,91 @@ class FVEngine:
                         and self.defs[n].base_instrument_id == b]
                 if len(stocks) + len(futs) > 1:
                     self.groups[b] = (stocks, futs)
-        self._stock_leg = {h: b for b, (st, _) in self.groups.items() for h in st}
+        # OB5X group for idx_mm: ETF (delta mult per lot) and index futures (exp(r tau)); all are hedge legs
+        if any(m.name == "idx_mm" for m in self.modules):
+            if any(m.name in ("etf_futures", "index_basket") for m in self.modules):
+                raise ValueError("idx_mm cannot run with etf_futures / index_basket: they trade the same "
+                                 "instruments with per-fill hedges outside the OB5X band")
+            legs = [n for n in self.names if _type(self.defs[n]) == "INDEX_TRACKING_ETF"] + \
+                   sorted(n for n in self.names if _type(self.defs[n]) == "INDEX_FUTURE")
+            self.groups[INDEX] = (legs, [])
+        self._stock_leg = {h: b for b, (st, _) in self.groups.items() for h in st if b != INDEX}
         self._grp_of = {i: b for b, (st, fu) in self.groups.items() for i in st + fu}
         self._solo = {n for n in self.names if _type(self.defs[n]) == "STOCK" and not n.endswith("_DUAL")
                       and n not in self._stock_leg and n + "_DUAL" not in self.defs}
+        mm = [m for m in self.modules if isinstance(m, _CompMM)]
+        if self.skew is not None:
+            for m in mm:
+                m.skew = self.skew
+        needed = {"ASML"} | ({INDEX, *_index_weights(self.defs)} if any(m.name == "idx_mm" for m in mm) else set())
+        self.fair.setup(self.defs, needed, self.index_weights)
+        if mm:
+            self.ctl = FloorControl(self, mm, bandit=self.bandit, fixed_level=self.fixed_level,
+                                    epoch_s=self.epoch_s, log_dir=self.log_dir)
+        if self.log_dir:
+            import csv
+            import os
+            os.makedirs(self.log_dir, exist_ok=True)
+
+            def open_csv(name, header):
+                path = os.path.join(self.log_dir, name)
+                new = not os.path.exists(path)
+                w = csv.writer(open(path, "a", newline="", buffering=1))
+                if new:
+                    w.writerow(header)
+                return w
+            self._hedge_csv = open_csv("hedges.csv", ["time_ns", "group", "instrument", "side", "volume", "price"])
+            self._mod_csv = open_csv("modules.csv", ["time_ns", "key", "fills", "lots", "edge", "cost"])
+            if INDEX in self.groups and self.fair.offset_hl is not None:
+                self._off_csv = open_csv("offsets.csv", ["time_ns", "instrument", "maker_mid", "stock_fair",
+                                                         "offset", "offset_ewma", "maker_inv"])
 
     def _limit(self, inst):
         return min(self.max_pos, self.delta_limit) if inst in self._solo else self.max_pos
 
+    def _band_of(self, b):
+        return self.idx_band if b == INDEX else self.band
+
     def _group_delta(self, b, now):
-        """Net delta of our own group trades: positions + owed hedges, minus other modules' hedges."""
-        stocks, futs = self.groups[b]
+        """Net delta of our own group trades: positions + owed hedges (times delta per lot), minus other
+        modules' hedges in the stock legs."""
+        legs, others = self.groups[b]
         pos = self._positions()
-        d = sum(pos.get(h, 0) + self.owed.get(h, 0.0) - self._foreign[h] for h in stocks)
-        for f in futs:
-            exp = self.defs[f].expiry
-            exp = exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)
-            g = math.exp(R * (exp.timestamp() - now / 1e9) / (365 * 86400))
-            d += g * (pos.get(f, 0) + self.owed.get(f, 0.0))
+        d = -sum(self._foreign[h] for h in legs if h in self._stock_leg)
+        for i in legs + others:
+            d += self._w(i, now) * (pos.get(i, 0) + self.owed.get(i, 0.0))
         return d
 
     def _reconcile_groups(self, now):
         """Safety net: a group delta of >= 1 lot that lasts longer than hedge_wait (refused or missed
-        hedge, partial fill) is owed on the stock leg with the most capacity."""
+        hedge, partial fill) is owed on the stock leg with the most capacity.
+        With a band: beyond band hi, hedge back to lo, split over the hedge legs by their delta room."""
         for b, (stocks, futs) in self.groups.items():
             if any(now - self._inflight[h][1] < self.hedge_wait_ns for h in stocks + futs if h in self._inflight):
                 self._resid_since.pop(b, None)
                 continue
             d = self._group_delta(b, now)
-            if self.band:
-                lo, hi = self.band
+            band = self._band_of(b)
+            if band:
+                lo, hi = band
                 if abs(d) <= hi:
                     continue
                 amt = d - math.copysign(lo, d)            # > 0: sell delta
                 side = "ask" if amt > 0 else "bid"
-                caps = {h: max(0.0, self._capacity(h, side)) for h in stocks}
+                caps = {h: max(0.0, self._capacity(h, side)) * self._w(h, now) for h in stocks}
                 tot = sum(caps.values())
                 if tot <= 0:
                     continue
                 amt = math.copysign(min(abs(amt), tot), amt)
                 for h in stocks:
-                    self.owed[h] -= amt * caps[h] / tot
+                    self.owed[h] -= amt * caps[h] / tot / self._w(h, now)
                 self.stats["band"]["hedges"] += 1
                 self.stats["band"]["lots"] += abs(amt)
+                self.stats["band_" + b]["lots"] += abs(amt)
+                if self.ctl is not None:
+                    self.ctl.on_band(b, abs(amt))
+                continue
+            if b == INDEX:
                 continue
             if abs(d) < 1:
                 self._resid_since.pop(b, None)
@@ -651,23 +1111,30 @@ class FVEngine:
             self._resid_since.pop(b, None)
 
     def _w(self, inst, now):
-        """Delta per lot within its group: exp(r tau) for a future, 1 for a stock or dual."""
+        """Delta per lot within its group: exp(r tau) for a future, the multiplier for the ETF, 1 for a
+        stock or dual. Also the price change per unit of the underlying (used for the quote skew)."""
         d = self.defs[inst]
-        if _type(d) != "STOCK_FUTURE":
+        t = _type(d)
+        if t == "INDEX_TRACKING_ETF":
+            return d.etf_multiplier
+        if t not in ("STOCK_FUTURE", "INDEX_FUTURE"):
             return 1.0
         exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
         return math.exp(R * (exp.timestamp() - now / 1e9) / (365 * 86400))
 
     def _band_room(self, inst, side, now):
         """Lots of a band quote that can fill without the group delta passing band_hi plus all the
-        hedge room left in X / X_DUAL, counting our other band quotes on the same side as filled."""
+        hedge room left in the hedge legs, counting our other band quotes on the same side as filled."""
         b = self._grp_of.get(inst)
-        if b is None or not self.band:
+        band = self._band_of(b) if b is not None else None
+        if not band:
             return float("inf")
         stocks, futs = self.groups[b]
         sgn = 1 if side == "bid" else -1
+        if b == INDEX and self.idx_room == "band":
+            return max(0.0, band[1] - sgn * self._group_delta(b, now)) / self._w(inst, now)
         hedge_side = "ask" if side == "bid" else "bid"
-        cap = sum(max(0.0, self._capacity(h, hedge_side)) for h in stocks)
+        cap = sum(max(0.0, self._capacity(h, hedge_side)) * self._w(h, now) for h in stocks)
         pending = 0.0
         for i2 in stocks + futs:
             if i2 != inst:
@@ -677,13 +1144,17 @@ class FVEngine:
                 o = self._ex.get_outstanding_orders(i2).get(oid)
                 if o is not None:
                     pending += o.volume * self._w(i2, now)
-        room = cap + self.band[1] - sgn * self._group_delta(b, now) - pending
+        room = cap + band[1] - sgn * self._group_delta(b, now) - pending
         return max(0.0, room) / self._w(inst, now)
 
     def _used(self, now):
         while self._sent and self._sent[0] <= now - 1_000_000_000:
             self._sent.popleft()
-        return len(self._sent)
+        n = len(self._sent)
+        ra = getattr(self._ex, "rate_available", None)   # behind the guard: never plan what it would refuse
+        if ra is not None:
+            n = max(n, self.budget - ra())
+        return n
 
     def _send(self, exchange, fn, *args, **kw):
         self._sent.append(now_ns(exchange))
@@ -698,21 +1169,36 @@ class FVEngine:
 
     def _process_fills(self, exchange, names):
         self._pc = None
+        now = now_ns(exchange)
         for n in names:
             for tr in exchange.poll_new_trades(n):
                 q = tr.volume if tr.side == "bid" else -tr.volume
+                mm = tr.order_id in self._hedge_ids or self._take_plans.get(tr.order_id, ("",))[0] in MM_MODULES
+                f = self.fair(n, self._ctx, quote=mm) if self._ctx is not None else None
                 if tr.order_id in self._hedge_ids:
                     self.owed[n] -= q
                     if self._inflight.get(n, (None,))[0] == tr.order_id:
                         del self._inflight[n]
+                    grp = self._grp_of.get(n)
+                    if f is not None and grp is not None:   # hedge cost vs fair (> 0: paid)
+                        st = self.stats["hedge_" + grp]
+                        st["fills"] += 1
+                        st["lots"] += abs(q)
+                        st["cost"] += (tr.price - f) * q
+                        if self.ctl is not None:
+                            self.ctl.on_hedge_fill(grp, (tr.price - f) * q, abs(q) * self._w(n, now))
+                    if self.fill_log is not None:
+                        self.fill_log.append((now, n, "hedge", q, tr.price, f))
                 elif tr.order_id in self._take_plans:
                     module, plans, group = self._take_plans[tr.order_id]
                     self.stats[module]["fills"] += 1
                     self.stats[module]["lots"] += abs(q)
-                    if self._ctx is not None:   # edge captured vs fair, per lot (sell above / buy below fair)
-                        f = self.fair(n, self._ctx)
-                        if f is not None:
-                            self.stats[module]["edge_lots"] += (f - tr.price) * q
+                    if f is not None:   # edge captured vs fair, per lot (sell above / buy below fair)
+                        self.stats[module]["edge_lots"] += (f - tr.price) * q
+                        if self.ctl is not None and module in MM_MODULES:
+                            self.ctl.on_quote_fill(now, n, q, tr.price, f, self._w(n, now))
+                    if self.fill_log is not None:
+                        self.fill_log.append((now, n, module, q, tr.price, f))
                     if plans:
                         self._assign_hedge(q, plans, group, module)
 
@@ -782,12 +1268,46 @@ class FVEngine:
         self._process_fills(exchange, self.names)
         self._reconcile_groups(now)
         ctx = Ctx(exchange, self.defs, self.names, now)
-        ctx.fv = lambda iid, c=ctx: self.fair(iid, c)
+        ctx.fv = lambda iid, c=ctx: self.fair(iid, c, quote=True)     # quoting modules (fut_mm, idx_mm)
+        ctx.fv_stock = lambda iid, c=ctx: self.fair(iid, c)
+        gd = {}
+
+        def gdelta(iid):   # group delta, once per pass
+            b = self._grp_of.get(iid)
+            if b is None:
+                return 0.0
+            if b not in gd:
+                gd[b] = self._group_delta(b, now)
+            return gd[b]
+        ctx.gdelta = gdelta
+        ctx.w = lambda iid: self._w(iid, now)
         self._ctx = ctx
         self._send_hedges(exchange, ctx, now)
         opps = [o for m in self.modules for o in m.opportunities(ctx)]
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
         self._maintain_quotes(exchange, ctx, [o for o in opps if o.kind == "quote"])
+        self._slow(now, ctx)
+
+    def _slow(self, now, ctx):
+        """Off the reaction path (after this pass's actions): markouts, epochs, bandit, stats log."""
+        if self.ctl is None or now < getattr(self, "_next_slow", 0):
+            return
+        self._next_slow = now + 100_000_000
+        end = self.ctl.end
+        self.ctl.slow(now, ctx)
+        if self._off_csv is not None and now >= getattr(self, "_next_off", 0):   # index makers vs stock fair, 1/s
+            self._next_off = now + 1_000_000_000
+            for i in self.groups[INDEX][0]:
+                mm, sf = self.fair.maker_mid(i), self.fair(i, ctx)
+                if mm is not None and sf is not None:
+                    ew = self.fair.off.get(i, (None,))[0]
+                    self._off_csv.writerow([now, i, mm, round(sf, 4), round(mm - sf, 4),
+                                            None if ew is None else round(ew, 4),
+                                            round(self.fair.maker_inv[i]) if i in self.fair.maker_inv else None])
+        if self._mod_csv is not None and end is not None and self.ctl.end != end:   # an epoch closed
+            for k, v in self.stats.items():
+                self._mod_csv.writerow([now, k, int(v.get("fills", 0)), round(v.get("lots", 0), 2),
+                                        round(v.get("edge_lots", 0), 4), round(v.get("cost", 0), 4)])
 
     def _batch(self, exchange):
         """Live behind the guard: order actions go out together, one round trip per batch."""
@@ -834,6 +1354,8 @@ class FVEngine:
                 continue
             self._sent.append(now_ns(exchange))
             sent.append((inst, batch.insert(inst, price=px, volume=abs(lots), side=side, order_type="ioc")))
+            if self._hedge_csv is not None:
+                self._hedge_csv.writerow([now, self._grp_of.get(inst, ""), inst, side, abs(lots), px])
 
     def _required_edge(self, module, inst, side):
         p = self._positions().get(inst, 0) * (1 if side == "bid" else -1)
@@ -930,6 +1452,15 @@ class FVEngine:
         want = {}
         for o in sorted(opps, key=lambda o: -o.edge):
             want.setdefault((o.instrument, o.side), o)
+        # orphans: a resting order we no longer track (its delete was refused, e.g. by the guard's rate
+        # limit, after the replacement went out) would sit at a stale price; delete it
+        tracked = set(self._quotes.values())
+        for inst in {k[0] for k in want} | {k[0] for k in self._quotes}:
+            for oid in list(exchange.get_outstanding_orders(inst)):
+                if oid not in tracked and self._used(now_ns(exchange)) < self.budget:
+                    self._sent.append(now_ns(exchange))
+                    batch.delete(inst, order_id=oid)
+                    self.stats["orphans"]["deleted"] += 1
         for key in list(self._quotes):
             if key not in want:
                 want[key] = None
@@ -942,9 +1473,10 @@ class FVEngine:
             if oid and cur is None:
                 del self._quotes[(inst, side)]
                 oid = None
-            size = 0
+            size = hard = 0
             if o is not None:
-                size = min(o.size, int(self._capacity(inst, side, replacing_quote=True)))
+                hard = int(self._capacity(inst, side, replacing_quote=True))
+                size = min(o.size, hard)
                 if o.band:
                     size = min(size, int(self._band_room(inst, side, now)))
                 for h, r in (o.plans[0] if o.plans else []):
@@ -960,6 +1492,13 @@ class FVEngine:
                 if size != cur.volume:
                     if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
                         size = max(cur.volume, size - cur.volume)
+                    elif cur.volume - 1 + size > hard:
+                        # an amend sets the remaining volume: after an in-flight fill of up to
+                        # cur.volume - 1 lots, a smaller amend can still add exposure past the limit
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=oid)
+                        self._quotes.pop((inst, side), None)
+                        continue
                     if size != cur.volume:
                         self._sent.append(now)
                         batch.amend(inst, order_id=oid, volume=size)
