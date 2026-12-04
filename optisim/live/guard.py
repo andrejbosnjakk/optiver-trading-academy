@@ -647,6 +647,13 @@ class Guard:
         self.safe._ex = new
         self.safe._inflight = {}
         self.safe.count_requests(RECONNECT_REQUESTS)
+        # pnl after a reconnect is not comparable with before: an exchange restart (4 Dec 15:28) comes back with
+        # an empty account (pnl 0), which the loss check read as a 264k drop. Rebase the peak and the average.
+        self.peak_pnl, self.avg_pnl = None, None
+        self._pnl_win.clear()
+        self._event(new, "pnl_rebased", f"positions after reconnect: {sum(1 for v in new.get_positions().values() if v)} non-zero")
+        if hasattr(self.strategy, "on_reconnect"):
+            self.strategy.on_reconnect(new)
         if self.feed is not None:
             self.feed.attach(new)
         self._reconnect_wait_s = 1.0
