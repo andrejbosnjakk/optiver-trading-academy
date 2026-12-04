@@ -699,8 +699,119 @@ class IdxMM(_CompMM):
         self.floor = {i: self.etf_edge if i in etf else self.fut_edge for i in self.insts}
 
 
+class OptionMM(Module):
+    """Two-sided option quotes managed by the common allocator."""
+    name = "option_mm"
+
+    def __init__(self, min_edge=0.15, size=3, skew=0.005, max_age_ms=1000, dynamic=True,
+                 rebalance_band=0.5):
+        if not (math.isfinite(min_edge) and min_edge > 0 and math.isfinite(skew) and skew >= 0
+                and isinstance(size, int) and size > 0 and math.isfinite(max_age_ms) and max_age_ms > 0
+                and math.isfinite(rebalance_band) and rebalance_band >= 0.5):
+            raise ValueError("invalid option_mm quoting parameters")
+        self.min_edge, self.size, self.skew = min_edge, size, skew
+        self.max_age_ns = int(max_age_ms * 1e6)
+        self.dynamic = dynamic
+        self.rebalance_band = rebalance_band
+        self._positions = defaultdict(int)
+        self._deltas = {}
+        self._hedge_targets = {}
+
+    def setup(self, defs):
+        self.valuation = _option_observer(defs, getattr(self, "volatility", 3.0))
+        self.inputs = self.valuation.inputs
+
+    def _fresh(self, ctx, ref):
+        if hasattr(ctx.ex, "sim_public_book_ns"):
+            ns = ctx.ex.sim_public_book_ns(ref)
+        else:
+            stamp = getattr(ctx.books[ref], "timestamp", None)
+            if stamp is None:
+                return False
+            stamp = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+            ns = round(stamp.timestamp() * 1e9)
+        return ns is not None and 0 <= ctx.now - ns <= self.max_age_ns
+
+    def record_fill(self, instrument, lots, plans):
+        self._positions[instrument] += lots
+        if not self._positions[instrument]:
+            del self._positions[instrument]
+            self._deltas.pop(instrument, None)
+        elif plans:
+            self._deltas.setdefault(instrument, plans[0][0])
+
+    def hedge_adjustments(self, ctx):
+        """Adjust whole-lot targets for this module's filled inventory, net by hedge instrument."""
+        if not (self._positions or self._hedge_targets):
+            return
+        exposure = defaultdict(float)
+        rows = self.valuation.snapshot(ctx)
+        for instrument, lots in self._positions.items():
+            row = rows[instrument]
+            ref, delta = row["reference"], row["hedge_delta"]
+            if delta is not None and row["tau"] > 0 and self._fresh(ctx, ref):
+                self._deltas[instrument] = (ref, delta)
+            # Freeze the last usable delta if the reference disappears. The fill's
+            # quote delta provides a fallback for inventory we have just opened.
+            if instrument in self._deltas:
+                ref, delta = self._deltas[instrument]
+                exposure[ref] += lots * delta
+
+        for ref in sorted(exposure.keys() | self._hedge_targets.keys()):
+            delta = exposure.get(ref, 0.0)
+            previous = self._hedge_targets.get(ref, 0)
+            if delta and abs(delta + previous) < self.rebalance_band:
+                continue
+            target = round(-delta)
+            if target != previous:
+                if target:
+                    self._hedge_targets[ref] = target
+                else:
+                    self._hedge_targets.pop(ref, None)
+                yield ref, target - previous
+
+    def opportunities(self, ctx):
+        out = []
+        for iid, row in self.valuation.snapshot(ctx).items():
+            ref, fair = row["reference"], row["fair"]
+            if fair is None or row["tau"] <= 0 or ctx.defs[iid].paused or not self._fresh(ctx, ref):
+                continue
+            tick = ctx.tick(iid)
+            delta = row["hedge_delta"]
+            spread = ctx.best(ref, "ask", True)[0] - ctx.best(ref, "bid", True)[0]
+            plans = [[(ref, delta)]] if abs(delta) >= 1e-8 else []
+            bounds = getattr(ctx.defs[iid], "price_limit", None)
+            for side, sign, opposite in (("bid", 1, "ask"), ("ask", -1, "bid")):
+                credit = self.min_edge
+                size = self.size
+                if self.dynamic:
+                    same_side_inventory = max(0, sign * ctx.pos.get(iid, 0))
+                    credit += abs(delta) * spread / 2 + self.skew * same_side_inventory
+                    hedge_book_side = side if delta > 0 else opposite
+                    if plans:
+                        depth = ctx.best(ref, hedge_book_side, True)[1]
+                        size = min(size, int(depth / abs(delta)))
+                price = fair - sign * credit
+                other = ctx.best(iid, opposite)
+                if other:
+                    price = sign * min(sign * price, sign * other[0] - tick)
+                price = round_to_tick(price, tick, side == "ask")
+                if size and price > 0 and (bounds is None or bounds.min <= price <= bounds.max):
+                    out.append(Opp(self.name, iid, side, price, size, sign * (fair-price), plans, "quote"))
+        return out
+
+
 MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, SmallMM,
-                               FutMM, IdxMM)}
+                               FutMM, IdxMM, OptionMM)}
+
+
+def _option_observer(defs, volatility):
+    if __package__:
+        from .option_valuation import OptionValuation
+    else:
+        from option_valuation import OptionValuation
+    return OptionValuation(defs, volatility, R)
+
 
 # Bandit floor levels per quoted instrument kind (both sides share one bandit)
 BANDIT_LEVELS = {"STOCK_FUTURE": (0.10, 0.15, 0.20, 0.25, 0.30), "DUAL": (0.04, 0.06, 0.08, 0.10),
@@ -943,7 +1054,8 @@ class FVEngine:
     def __init__(self, modules=None, position_limit=30, max_actions_per_s=20, hedge_slack=0.05, unwind=1.0,
                  hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None, idx_band=None, skew=None,
                  bandit=False, fixed_level=None, epoch_s=30.0, index_weights=None, log_dir=None,
-                 keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0):
+                 keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0,
+                 value_options=False, option_volatility=3.0):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -981,6 +1093,9 @@ class FVEngine:
         self.idx_room = idx_room
         inv = _pair(idx_inv_skew)
         self.fair = FairValue(fair_sizes, idx_offset_hl, None if inv is None else (inv[0] / 100, inv[1] / 100))
+        self.value_options = value_options
+        self.option_volatility = option_volatility
+        self.option_valuation = None
         self._ctx = None
         self._pc = None
         if modules is None:
@@ -990,6 +1105,7 @@ class FVEngine:
         if isinstance(modules, dict):
             modules = [MODULES[k](**(v or {})) for k, v in modules.items()]
         self.modules = modules
+        self.option_mm = next((m for m in modules if isinstance(m, OptionMM)), None)
         self.max_pos = position_limit
         self.budget = max_actions_per_s
         self.slack = hedge_slack
@@ -1005,7 +1121,7 @@ class FVEngine:
         self._quotes = {}                    # (instrument, side) -> order id
         self._quote_px = {}                  # quote order id -> price (the order update may not be in yet)
         self._hold = {}                      # (instrument, side) -> ns until which we do not quote it
-        self._foreign = defaultdict(float)   # group-leg lots owed for other modules' hedges (index, pcp)
+        self._foreign = defaultdict(float)   # group-leg hedge targets from other modules (index, pcp, options)
         self._resid_since = {}               # group -> (first ns a residual delta was seen)
         self.defs = None
         self.stats = defaultdict(lambda: defaultdict(float))   # module -> counters
@@ -1013,8 +1129,14 @@ class FVEngine:
     # ---- bookkeeping ----
     def _setup(self, exchange):
         self.defs = exchange.get_instruments()
+        if self.option_mm:
+            self.option_mm.volatility = self.option_volatility
         for m in self.modules:
             m.setup(self.defs)
+        if self.option_mm:
+            self.option_valuation = self.option_mm.valuation
+        elif self.value_options:
+            self.option_valuation = _option_observer(self.defs, self.option_volatility)
         self.names = sorted({n for m in self.modules for n in m.inputs})
         # delta groups: stock X, X_DUAL (delta 1) and the futures on X (delta exp(r*tau)), if a group module runs
         self.groups = {}
@@ -1074,13 +1196,12 @@ class FVEngine:
         return self.idx_band if b == INDEX else self.band
 
     def _group_delta(self, b, now):
-        """Net delta of our own group trades: positions + owed hedges (times delta per lot), minus other
-        modules' hedges in the stock legs."""
+        """Net delta of group trades, excluding hedge targets assigned to other modules."""
         legs, others = self.groups[b]
         pos = self._positions()
-        d = -sum(self._foreign[h] for h in legs if h in self._stock_leg)
+        d = 0.0
         for i in legs + others:
-            d += self._w(i, now) * (pos.get(i, 0) + self.owed.get(i, 0.0))
+            d += self._w(i, now) * (pos.get(i, 0) + self.owed.get(i, 0.0) - self._foreign.get(i, 0.0))
         return d
 
     def _reconcile_groups(self, now):
@@ -1209,13 +1330,18 @@ class FVEngine:
                     module, plans, group = self._take_plans[tr.order_id]
                     self.stats[module]["fills"] += 1
                     self.stats[module]["lots"] += abs(q)
+                    if module == "option_mm":
+                        mark = self.option_valuation.rows.get(n)
+                        f = mark["fair"] if mark else None
                     if f is not None:   # edge captured vs fair, per lot (sell above / buy below fair)
                         self.stats[module]["edge_lots"] += (f - tr.price) * q
                         if self.ctl is not None and module in MM_MODULES:
                             self.ctl.on_quote_fill(now, n, q, tr.price, f, self._w(n, now))
                     if self.fill_log is not None:
                         self.fill_log.append((now, n, module, q, tr.price, f))
-                    if plans:
+                    if module == "option_mm":
+                        self.option_mm.record_fill(n, q, plans)
+                    elif plans:
                         self._assign_hedge(q, plans, group, module)
 
     def _assign_hedge(self, q, plans, group=False, module=None):
@@ -1294,10 +1420,20 @@ class FVEngine:
         if self.defs is None:
             self._setup(exchange)
         now = now_ns(exchange)
+        if self.option_valuation is not None and self.option_mm is None:
+            observer = self.option_valuation
+            observer.snapshot(Ctx(exchange, self.defs, observer.inputs, now))
         self.fair.update(exchange)
         self._process_fills(exchange, self.names)
-        self._reconcile_groups(now)
         ctx = Ctx(exchange, self.defs, self.names, now)
+        if self.option_mm:
+            for ref, adjustment in self.option_mm.hedge_adjustments(ctx):
+                # The target includes both fills and debt. The existing IOC path
+                # subtracts actual fills, so a partial fill leaves only its remainder owed.
+                self.owed[ref] += adjustment
+                if ref in self._grp_of:
+                    self._foreign[ref] += adjustment
+        self._reconcile_groups(now)
         ctx.fv = lambda iid, c=ctx: self.fair(iid, c, quote=True)     # quoting modules (fut_mm, idx_mm)
         ctx.fv_stock = lambda iid, c=ctx: self.fair(iid, c)
         gd = {}
@@ -1313,9 +1449,14 @@ class FVEngine:
         ctx.w = lambda iid: self._w(iid, now)
         self._ctx = ctx
         self._send_hedges(exchange, ctx, now)
-        opps = [o for m in self.modules for o in m.opportunities(ctx)]
+        opps = [o for m in self.modules if m is not self.option_mm for o in m.opportunities(ctx)]
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
-        self._maintain_quotes(exchange, ctx, [o for o in opps if o.kind == "quote"])
+        quotes = [o for o in opps if o.kind == "quote"]
+        quote_ctx = ctx
+        if self.option_mm:
+            quote_ctx = Ctx(exchange, self.defs, self.option_mm.inputs, now_ns(exchange))
+            quotes.extend(self.option_mm.opportunities(quote_ctx))
+        self._maintain_quotes(exchange, quote_ctx, quotes)
         self._slow(now, ctx)
 
     def _slow(self, now, ctx):
@@ -1570,8 +1711,21 @@ class FVEngine:
                 del self._hold[key]
             elif key in want:
                 want[key] = None
-        # the budget goes first to removing quotes, then by fills per action (live 4 Dec):
-        # ETF > futures on a stock > X_DUAL with futures (ASML_DUAL) > other X_DUAL > index futures
+        # Reserve same-direction hedge capacity for option quotes across strikes.
+        # A pending delete may still fill, so release its reservation on a later pass.
+        reserved = defaultdict(float)
+        previous = {}
+        if self.option_mm:
+            for key, oid in self._quotes.items():
+                module, plans, _ = self._take_plans[oid]
+                order = ctx.orders.get(key[0], {}).get(oid)
+                if module == "option_mm" and plans and order:
+                    h, ratio = plans[0][0]
+                    direction = "ask" if (ratio > 0) == (order.side == "bid") else "bid"
+                    lots = order.volume * abs(ratio)
+                    reserved[h, direction] += lots
+                    previous[key, h, direction] = lots
+        # Withdrawals first, then the team's priority based on fills per action.
         order = sorted(want.items(), key=lambda kv: (kv[1] is not None, self._quote_rank(kv[0][0])))
         for (inst, side), o in order:
             now = now_ns(exchange)
@@ -1590,12 +1744,19 @@ class FVEngine:
                     size = min(size, int(self._band_room(inst, side, now)))
                 for h, r in (o.plans[0] if o.plans else []):
                     hedge_side = "ask" if (r > 0) == (side == "bid") else "bid"
-                    size = min(size, int(self._capacity(h, hedge_side) / abs(r)))
+                    room = self._capacity(h, hedge_side)
+                    if o.module == "option_mm":
+                        old = previous.get(((inst, side), h, hedge_side), 0)
+                        room -= reserved[h, hedge_side] - old
+                    size = min(size, int(room / abs(r)))
+                    if o.module == "option_mm":
+                        reserved[h, hedge_side] += max(0, size * abs(r) - old)
             if size < 1:
                 if cur:
                     self._sent.append(now)
                     batch.delete(inst, order_id=oid)
-                    self._quotes.pop((inst, side), None)
+                    if not (self.option_mm and inst in self.option_valuation.sources):
+                        self._quotes.pop((inst, side), None)
                 continue
             if cur and abs(cur.price - o.price) < 1e-9:
                 if size != cur.volume:
@@ -1606,13 +1767,20 @@ class FVEngine:
                         # cur.volume - 1 lots, a smaller amend can still add exposure past the limit
                         self._sent.append(now)
                         batch.delete(inst, order_id=oid)
-                        self._quotes.pop((inst, side), None)
+                        if o.module != "option_mm":
+                            self._quotes.pop((inst, side), None)
                         continue
                     if size != cur.volume:
                         self._sent.append(now)
                         batch.amend(inst, order_id=oid, volume=size)
                 continue
             if cur:
+                if o.module == "option_mm":
+                    # Confirm disappearance on the next pass before replacing. A
+                    # refused delete leaves the old order tracked and retryable.
+                    self._sent.append(now)
+                    batch.delete(inst, order_id=oid)
+                    continue
                 size = min(size, int(self._capacity(inst, side)))   # counts the old quote as if it fills
                 self._sent.append(now)
                 batch.delete(inst, order_id=oid)

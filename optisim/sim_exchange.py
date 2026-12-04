@@ -108,6 +108,7 @@ class SimExchange:
         n_inst = len(self.instruments)
         self.latency_ns = int(round(latency_ms * 1e6))
         self.book = Book(n_inst)
+        self._public_book_ns = [None] * n_inst
 
         # event stream, consumed in chunks of python lists (much faster to index than numpy)
         self._ev = events
@@ -195,12 +196,14 @@ class SimExchange:
                     if ours[inst][1 - side]:
                         taken = self._passive_fills(ts, inst, side, tick_l[i], vol_l[i], oid_l[i])
                     if not ioc_l[i]:
+                        self._public_book_ns[inst] = ts
                         book.add(oid_l[i], inst, side, tick_l[i], vol_l[i])
                         if taken:
                             book.consume(oid_l[i], taken)
                 elif a == TRADE:
                     self._public_trade(ts, inst, tick_l[i], vol_l[i], side_l[i], oid_l[i])
                 elif not ioc_l[i]:
+                    self._public_book_ns[inst] = ts
                     book.update(oid_l[i], vol_l[i])
                 i += 1
             self.events_processed += i - start
@@ -555,6 +558,9 @@ class SimExchange:
                 s.volume, s.side = o.volume, SIDE_NAMES[side]
                 out[o.order_id] = s
         return out
+
+    def sim_public_book_ns(self, instrument_id):
+        return self._public_book_ns[self._code[instrument_id]]
 
     def get_last_price_book(self, instrument_id):
         """Historical book (minus liquidity we consumed) merged with our own resting orders."""

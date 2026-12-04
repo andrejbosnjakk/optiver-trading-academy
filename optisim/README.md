@@ -40,11 +40,80 @@ Output goes to `runs/<run_name>/`:
 
 Replay speed: about 1.6M events/s with a strategy that does nothing, so the full 26h runs in about 4s plus 2s to load.
 
+## Option valuation
+
+Read-only CSV snapshot from an order feed, using the supplied UTC replay time:
+
+```
+python -m optisim.analysis.option_values comp --at "2026-11-27 08:15Z" > options.csv
+python -m unittest optisim.tests.test_option_valuation
+```
+
+Pass `--definitions instruments.json` with an export from the same instance to cover the
+entire listed universe, including options with no feed rows. Otherwise the snapshot uses
+the instrument IDs observed in the orders file and the simulator's instrument definitions.
+Each option has its reference instrument, pricing inputs, market bid/ask and model marks,
+or a reason for a missing mark.
+
+The stock reference is its two-sided midpoint after removing our displayed volume. An
+index uses a future on the same index with identical expiry, discounted to implied spot.
+The snapshot uses the last available book as of the timestamp, with no age cutoff.
+Volatility defaults to the course exercise value of 3.0 (300%) and can be changed with
+`--volatility`. An explicit index-option volatility in contract metadata takes priority.
+Rates use contract metadata when present and otherwise default to 0.03. Delta and gamma
+are with respect to spot. Vega is per unit of decimal volatility (divide by 100 for one
+volatility point). Hedge delta is the option price sensitivity per unit move of the
+reference instrument. At exact expiry the model returns intrinsic value, half-delta
+at the strike and undefined gamma there. Past expiry it reports an expired contract.
+
+For in-process use, `FVEngine(modules=[], value_options=True)` is valuation only.
+After each tick, read `engine.option_valuation.rows` for the latest snapshot. With trading
+modules configured, the same flag additionally observes their run. For flat uploads
+using this flag, include `option_valuation.py` next to `fv_engine.py`.
+
+The regression fixture covers the course notebook's 31-instrument inventory and all 12
+listed options. At team baseline `f7639eb`, the default modules on its synthetic
+one-second tape (100 ms decision interval, 5 ms latency, position limit 30, 20 actions/s)
+produced 23 actions, 23 fills, mid P&L -17.50 and zero violations.
+
 ## Running live
 
 Copy `live_runner.py` and your strategy file to the cloud environment, then:
 `python live_runner.py my_strategy:MyStrategy --tick-ms 100`. It only needs `optibook`. It
 calls `on_tick` on the same tick grid as the sim and reconnects after a forced disconnect.
+
+## Option quoting
+
+To run the team's default modules together with option quoting in a replay, construct
+`FVEngine(modules="dual_arb,stock_futures,etf_futures,pcp,option_mm")`.
+For an isolated replay, use `FVEngine(modules="option_mm")`. The module discovers calls
+and puts from the same contract definitions as the valuation snapshot.
+
+The starting settings quote up to three lots per side. Each price sits at least 0.15
+price units from model fair value. The module adds half the reference spread times
+absolute hedge delta and widens the side that would increase existing option inventory.
+It caps size using displayed hedge depth and the shared allocator's available room.
+These settings are starting assumptions for replay experiments. For a fixed-spread
+comparison, use `FVEngine(modules={"option_mm": {"dynamic": False}})`.
+
+Quotes are passive against the visible book when priced. The market can move during
+submission. A missing, one-sided or stale reference (one second by default) triggers
+withdrawal through the shared action budget. Outstanding orders remain exposed until
+cancellation succeeds.
+
+The engine revalues the delta of inventory filled by `option_mm` and nets it across
+strikes sharing a hedge instrument. Stock options hedge in their stock and OB5X
+options in their same-expiry future. The default `rebalance_band=0.5` targets the
+nearest whole lot. Set a larger band to tolerate more residual delta and trade less.
+Target changes go through the shared hedge IOC path. Partial fills leave the remaining
+lots owed for a later pass, subject to available liquidity and the existing limits.
+The module holds the last usable delta when a reference goes stale. It tracks fills
+from the current engine session, so pre-existing option inventory and parity trades
+are outside its hedge targets. Option hedge targets stay outside the stock and index
+makers' group delta so their band hedgers do not undo them.
+
+Run `python -m unittest -v optisim.tests.test_option_quotes optisim.tests.test_option_valuation`
+for the synthetic all-contract replay and valuation checks.
 
 ## Model (what the sim assumes)
 
