@@ -1273,6 +1273,20 @@ class FVEngine:
         t = ctx.tick(inst)
         return round_to_tick(q[0] + self.slack, t, True) if side == "bid" else round_to_tick(q[0] - self.slack, t, False)
 
+    def on_reconnect(self, exchange):
+        """Called by the guard after a reconnect (fresh client). Order ids we tracked may be gone; resting
+        orders we still have are untracked and removed by the orphan sweep. If the account came back empty
+        (exchange restart), hedges owed for the old positions must not be sent."""
+        self._quotes.clear()
+        self._quote_px.clear()
+        self._inflight.clear()
+        self._hold.clear()
+        self._pc = None
+        if not any(exchange.get_positions().values()):
+            self.owed.clear()
+            self._foreign.clear()
+            self._resid_since.clear()
+
     # ---- main ----
     def on_tick(self, exchange):
         self._ex = exchange
