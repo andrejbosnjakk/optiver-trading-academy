@@ -3,7 +3,7 @@
 Run:     cmp_comp2.py run <configs> <latencies> <jobs> [start end]     (one run dir per config, runs/c2_*;
          a config written cfg@lat runs at that latency only)
 Report:  cmp_comp2.py report <configs> <latencies> [tag]               (busy 10-15 UTC / quiet tables)
-Configs: old, futmm, futcomp, idx, skew, bandit, inv (+ makers' inventory skew), fix0..fix4 (fixed floor
+Configs: old, futmm, futcomp, idx, skew, bandit, inv (+ makers' inventory skew), live (deploy_live5), fix0..fix4 (fixed floor
 level k on top of 'skew').
 """
 import json
@@ -48,6 +48,11 @@ def make(cfg):
         import fv_engine_old as m
         return m.FVEngine({k: m.DEFAULT_MODULES[k] for k in LIVE}, position_limit=95, max_actions_per_s=23)
     import optisim.strategies.fv_engine as m
+    if cfg == "live":   # the deploy_live5 command (4 Dec review): engine defaults, 20/s, short-round bandit
+        mods = {k: dict(m.DEFAULT_MODULES[k]) for k in ("dual_arb", "stock_futures", "fut_mm", "idx_mm")}
+        kw = dict(COMMON, max_actions_per_s=20, bandit=True, epoch_s=10, bandit_hl=6)
+        kw.update(extra)
+        return m.FVEngine(mods, **kw)
     mods = {k: dict(m.DEFAULT_MODULES[k]) for k in LIVE}
     mods["stock_futures"] = {"min_edge": 0.10, "exit_edge": None, "calendar": False}
     kw = dict(COMMON)

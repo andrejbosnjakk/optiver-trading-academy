@@ -566,13 +566,15 @@ class _CompMM(Module):
     the group delta, which the engine's band hedges. floor[inst] is fixed or set by the engine's bandit.
     skew: all quotes move by skew * group delta * delta per lot (long -> asks more aggressive, bids less),
     so the taker flow rebalances the group.
-    A quote is replaced when the target price changes, except when only the floor moved it back (fair
-    moved) by no more than `requote` and it is still the best price.
+    A resting quote is kept (moving it costs a delete + an insert: optibook's amend changes only the volume)
+    until the reference (fair - skew) has moved >= half a tick since it was placed, or a competitor is at
+    or better than its price.
     Time at best is accumulated per (inst, side, UTC hour) in best_ns, total time per hour in elapsed_ns."""
 
     def __init__(self, size, requote, skew):
         self.size, self.requote, self.skew = size, requote, skew
         self.floor = {}
+        self._set_ref = {}             # (inst, side) -> reference price when the quote was placed
         self.best_ns = defaultdict(int)
         self.elapsed_ns = defaultdict(int)
         self._last_ns = None
@@ -602,12 +604,12 @@ class _CompMM(Module):
             fl = min(round_to_tick(ref - self.floor[inst], t, False), round_to_tick(fair, t, False))
             target = fl if other is None else min(fl, round_to_tick(other[0] + t, t, False))
         if cur is not None and abs(cur.price - target) > 1e-9:
-            floor_bound = abs(target - fl) < 1e-9
-            more_aggressive = sgn * (target - cur.price) > 0          # cur is inside the target
-            still_best = other is None or sgn * (other[0] - cur.price) > -1e-9
-            if floor_bound and more_aggressive and still_best \
-                    and sgn * (cur.price - ref) >= self.floor[inst] - self.requote - 1e-9:
+            ref0 = self._set_ref.get((inst, side))
+            improved_on = other is not None and sgn * (other[0] - cur.price) < 1e-9   # at or better than ours
+            if ref0 is not None and abs(ref - ref0) < 0.5 * t and not improved_on:
                 return cur.price
+        if cur is None or abs(cur.price - target) > 1e-9:
+            self._set_ref[(inst, side)] = ref
         return target
 
     def opportunities(self, ctx):
@@ -640,15 +642,19 @@ class FutMM(_CompMM):
     group_kind = "stock"
 
     def __init__(self, base="ASML", min_edge=0.10, size=50, requote=0.03, track=False, dual_edge=None, skew=0.0):
+        """base: one stock or several, comma-separated ("ASML,SAP": SAP has no futures, so SAP_DUAL only)."""
         super().__init__(size, requote, skew)
-        self.base, self.min_edge, self.track = base, min_edge, track
+        self.bases = [b for b in base.split(",") if b] if isinstance(base, str) else list(base)
+        self.base, self.min_edge, self.track = self.bases[0], min_edge, track
         self.dual_edge = min_edge if dual_edge is None else dual_edge
         self._set_fair = {}            # (inst, side) -> fair when the quote was set (track=False)
 
     def setup(self, defs):
-        futs = sorted(n for n in defs if _type(defs[n]) == "STOCK_FUTURE" and defs[n].base_instrument_id == self.base)
-        self.insts = futs + ([self.base + "_DUAL"] if self.base + "_DUAL" in defs else [])
-        self.inputs = self.insts + [self.base]
+        self.insts = []
+        for b in self.bases:
+            self.insts += sorted(n for n in defs if _type(defs[n]) == "STOCK_FUTURE" and defs[n].base_instrument_id == b)
+            self.insts += [b + "_DUAL"] if b + "_DUAL" in defs else []
+        self.inputs = self.insts + [b for b in self.bases if b in defs]
         self.floor = {i: self.dual_edge if i.endswith("_DUAL") else self.min_edge for i in self.insts}
 
     def _price(self, ctx, inst, side, fair, cur, other):
@@ -679,15 +685,17 @@ class IdxMM(_CompMM):
     name = "idx_mm"
     group_kind = "index"
 
-    def __init__(self, etf_edge=0.05, fut_edge=0.15, size=1000, requote=0.03, skew=0.0):
+    def __init__(self, etf_edge=0.05, fut_edge=0.15, size=1000, requote=0.03, skew=0.0, quote_futures=True):
+        """quote_futures=False: quote the ETF only; the index futures stay hedge legs of the OB5X group
+        (live 4 Dec: they took 41% of our actions for ~12 fills/min each)."""
         super().__init__(size, requote, skew)
-        self.etf_edge, self.fut_edge = etf_edge, fut_edge
+        self.etf_edge, self.fut_edge, self.quote_futures = etf_edge, fut_edge, quote_futures
 
     def setup(self, defs):
         etf = [n for n in defs if _type(defs[n]) == "INDEX_TRACKING_ETF"]
         futs = sorted(n for n in defs if _type(defs[n]) == "INDEX_FUTURE")
-        self.insts = etf + futs
-        self.inputs = self.insts + sorted(k for k in _index_weights(defs) if k in defs)
+        self.insts = etf + (futs if self.quote_futures else [])
+        self.inputs = etf + futs + sorted(k for k in _index_weights(defs) if k in defs)
         self.floor = {i: self.etf_edge if i in etf else self.fut_edge for i in self.insts}
 
 
@@ -770,8 +778,9 @@ class FloorControl:
             levels = BANDIT_LEVELS["DUAL" if i.endswith("_DUAL") else t]
             if fixed_level is not None:
                 m.floor[i] = levels[min(fixed_level, len(levels) - 1)]
-            if bandit:
-                self.bandits[i] = FloorBandit(levels, seed=hash(i) % 1000)
+            if bandit:   # starts at the level nearest the module's configured floor
+                start = min(range(len(levels)), key=lambda k: abs(levels[k] - m.floor[i]))
+                self.bandits[i] = FloorBandit(levels, start=start, half_life=half_life, seed=hash(i) % 1000)
                 m.floor[i] = levels[self.bandits[i].i]
         self.cost = defaultdict(float)       # group -> discounted hedge cost
         self.hedged = defaultdict(float)     # group -> discounted hedged delta lots (all hedges)
@@ -909,8 +918,10 @@ DEFAULT_MODULES = {
     "etf_futures": dict(min_edge=0.05),
     "index_basket": dict(min_edge=0.20),
     "pcp": dict(min_edge=0.20),
-    "fut_mm": dict(min_edge=0.15, dual_edge=0.06, track=True, skew=0.002),
-    "idx_mm": dict(etf_edge=0.05, fut_edge=0.15, skew=0.002),
+    # live (4 Dec review): SAP_DUAL quoted too, index futures hedge-only, floors at the bandit's lowest
+    # levels for short rounds (the bandit only moves them up when the reward says so)
+    "fut_mm": dict(base="ASML,SAP", min_edge=0.10, dual_edge=0.06, track=True, skew=0.002),
+    "idx_mm": dict(etf_edge=0.03, fut_edge=0.15, skew=0.002, quote_futures=False),
 }
 # index_basket is off: on comp2 the OB5X futures sit 0.2-0.8 from the stock-based fair for hours (the
 # makers' offset does not close within minutes), so it would keep trading the same persistent gap
@@ -932,7 +943,7 @@ class FVEngine:
     def __init__(self, modules=None, position_limit=30, max_actions_per_s=20, hedge_slack=0.05, unwind=1.0,
                  hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None, idx_band=None, skew=None,
                  bandit=False, fixed_level=None, epoch_s=30.0, index_weights=None, log_dir=None,
-                 keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None):
+                 keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -945,6 +956,8 @@ class FVEngine:
         skew: overrides the skew of fut_mm / idx_mm (quote shift per lot of group delta; 0 = off).
         bandit: floors of fut_mm / idx_mm chosen per instrument by a FloorBandit (see FloorControl);
         fixed_level k: every floor at level k of BANDIT_LEVELS instead (bandit off).
+        epoch_s / bandit_hl: bandit epoch length and half-life in epochs (short rounds: 10 s / 6). The bandit
+        starts at the level nearest each module's floor (fut_mm min_edge / dual_edge, idx_mm etf_edge).
         index_weights: raw OB5X weights overriding get_instruments (the sim has only estimates).
         log_dir: write epochs.csv (per epoch per quoted instrument), hedges.csv (every hedge sent),
         modules.csv (cumulative per-module stats, every epoch) and offsets.csv (index makers' pair mid vs the
@@ -959,7 +972,7 @@ class FVEngine:
         self.band = _pair(band)
         self.idx_band = _pair(idx_band) or self.band or (40.0, 70.0)
         self.skew = skew
-        self.bandit, self.fixed_level, self.epoch_s = bandit, fixed_level, epoch_s
+        self.bandit, self.fixed_level, self.epoch_s, self.bandit_hl = bandit, fixed_level, epoch_s, bandit_hl
         self.index_weights = index_weights
         self.log_dir = log_dir
         self.fill_log = [] if keep_fill_log else None
@@ -990,6 +1003,8 @@ class FVEngine:
         self._hedge_ids = {}                 # hedge order id -> instrument
         self._inflight = {}                  # instrument -> (order id, sent ns) of the last hedge IOC
         self._quotes = {}                    # (instrument, side) -> order id
+        self._quote_px = {}                  # quote order id -> price (the order update may not be in yet)
+        self._hold = {}                      # (instrument, side) -> ns until which we do not quote it
         self._foreign = defaultdict(float)   # group-leg lots owed for other modules' hedges (index, pcp)
         self._resid_since = {}               # group -> (first ns a residual delta was seen)
         self.defs = None
@@ -1028,11 +1043,12 @@ class FVEngine:
         if self.skew is not None:
             for m in mm:
                 m.skew = self.skew
-        needed = {"ASML"} | ({INDEX, *_index_weights(self.defs)} if any(m.name == "idx_mm" for m in mm) else set())
+        needed = {"ASML"} | {b for m in mm for b in getattr(m, "bases", ()) if b in self.defs} \
+            | ({INDEX, *_index_weights(self.defs)} if any(m.name == "idx_mm" for m in mm) else set())
         self.fair.setup(self.defs, needed, self.index_weights)
         if mm:
             self.ctl = FloorControl(self, mm, bandit=self.bandit, fixed_level=self.fixed_level,
-                                    epoch_s=self.epoch_s, log_dir=self.log_dir)
+                                    epoch_s=self.epoch_s, half_life=self.bandit_hl, log_dir=self.log_dir)
         if self.log_dir:
             import csv
             import os
@@ -1330,6 +1346,51 @@ class FVEngine:
         if sent:
             self._process_fills(exchange, [inst for inst, _ in sent])
 
+    def _own_cross(self, exchange, inst, side, px):
+        """Our orders on the other side of inst that an order at px would trade with (resting, or a quote
+        whose order update has not arrived yet). The exchange rejects self-trades and may disconnect."""
+        opp = "ask" if side == "bid" else "bid"
+        out = {oid: o.price for oid, o in exchange.get_outstanding_orders(inst).items() if o.side == opp}
+        oid = self._quotes.get((inst, opp))
+        if oid is not None and oid not in out and oid in self._quote_px:
+            out[oid] = self._quote_px[oid]
+        return [oid for oid, p in out.items() if (px >= p - 1e-9 if side == "bid" else px <= p + 1e-9)]
+
+    def _hedge_order(self, exchange, ctx, inst, lots):
+        """(signed lots capped by the room to the limit, side, price) of a hedge IOC, or None."""
+        side = "bid" if lots > 0 else "ask"
+        # never send a hedge past the limit (it would disconnect, and be retried every tick)
+        pos = self._positions().get(inst, 0)
+        open_vol = sum(o.volume for o in exchange.get_outstanding_orders(inst).values() if o.side == side)
+        lim = self._limit(inst)
+        room = (lim - pos if side == "bid" else lim + pos) - open_vol
+        lots = min(abs(lots), max(0, int(room))) * (1 if side == "bid" else -1)
+        px = self._hedge_price(ctx, inst, side) if lots else None
+        return None if px is None else (lots, side, px)
+
+    def _reroute(self, exchange, ctx, inst, lots, now):
+        """A hedge in inst would cross our own quote: move it to the group leg (other expiry, the stock,
+        the ETF / an index future) with most room whose hedge does not. Returns (inst, order) or None."""
+        b = self._grp_of.get(inst)
+        if b is None:
+            return None
+        best = None
+        for alt in self.groups[b][0] + self.groups[b][1]:
+            if alt == inst:
+                continue
+            alt_lots = int(round(lots * self._w(inst, now) / self._w(alt, now)))
+            h = self._hedge_order(exchange, ctx, alt, alt_lots) if alt_lots else None
+            if h is None or self._own_cross(exchange, alt, h[1], h[2]):
+                continue
+            if best is None or abs(h[0]) * self._w(alt, now) > abs(best[1][0]) * self._w(best[0], now):
+                best = (alt, h)
+        if best is not None:
+            alt, (alt_lots, _, _) = best
+            self.owed[inst] -= alt_lots * self._w(alt, now) / self._w(inst, now)
+            self.owed[alt] += alt_lots
+            self.stats["hedge_reroute"]["lots"] += abs(alt_lots)
+        return best
+
     def _queue_hedges(self, exchange, ctx, now, batch, sent):
         for inst, q in sorted(self.owed.items(), key=lambda kv: -abs(kv[1])):
             lots = int(round(q))
@@ -1340,18 +1401,30 @@ class FVEngine:
                 continue    # live: the fills of the last hedge may not have arrived yet
             if self._used(now) >= self.budget:
                 return
-            side = "bid" if lots > 0 else "ask"
-            # never send a hedge past the limit (it would disconnect, and be retried every tick)
-            pos = self._positions().get(inst, 0)
-            open_vol = sum(o.volume for o in exchange.get_outstanding_orders(inst).values() if o.side == side)
-            lim = self._limit(inst)
-            room = (lim - pos if side == "bid" else lim + pos) - open_vol
-            lots = min(abs(lots), max(0, int(room))) * (1 if side == "bid" else -1)
-            if lots == 0:
+            h = self._hedge_order(exchange, ctx, inst, lots)
+            if h is None:
                 continue
-            px = self._hedge_price(ctx, inst, side)
-            if px is None:
-                continue
+            cross = self._own_cross(exchange, inst, h[1], h[2])
+            if cross:
+                alt = self._reroute(exchange, ctx, inst, h[0], now)
+                if alt is None:
+                    # fallback: pull the quote(s) in the way and keep that side off briefly; hedge next pass
+                    opp = "ask" if h[1] == "bid" else "bid"
+                    for oid in cross:
+                        if self._used(now) >= self.budget:
+                            return
+                        self._sent.append(now_ns(exchange))
+                        batch.delete(inst, order_id=oid)
+                        if self._quotes.get((inst, opp)) == oid:
+                            del self._quotes[(inst, opp)]
+                    self._hold[(inst, opp)] = now + 500_000_000
+                    self.stats["hedge_cancel_quote"]["count"] += 1
+                    continue
+                inst, h = alt
+                fl = self._inflight.get(inst)
+                if fl and now - fl[1] < self.hedge_wait_ns:
+                    continue    # owed moved; sent once the leg's last hedge has settled
+            lots, side, px = h
             self._sent.append(now_ns(exchange))
             sent.append((inst, batch.insert(inst, price=px, volume=abs(lots), side=side, order_type="ioc")))
             if self._hedge_csv is not None:
@@ -1443,7 +1516,20 @@ class FVEngine:
             r = p.result()
             if r.success:
                 self._quotes[key] = r.order_id
+                self._quote_px[r.order_id] = o.price
                 self._take_plans[r.order_id] = (o.module, o.plans, o.group)
+
+    def _quote_rank(self, inst):
+        t = _type(self.defs[inst])
+        if t == "INDEX_TRACKING_ETF":
+            return 0
+        if t == "STOCK_FUTURE":
+            return 1
+        if inst.endswith("_DUAL"):
+            base = inst[:-5]
+            return 2 if any(_type(d) == "STOCK_FUTURE" and d.base_instrument_id == base
+                            for d in self.defs.values()) else 3
+        return 4
 
     def _queue_quotes(self, exchange, ctx, opps, batch, inserts):
         """Decide every quote action and queue it on the batch (deletes before the inserts that
@@ -1464,7 +1550,16 @@ class FVEngine:
         for key in list(self._quotes):
             if key not in want:
                 want[key] = None
-        for (inst, side), o in want.items():
+        now = now_ns(exchange)
+        for key, until in list(self._hold.items()):   # pulled for a hedge in the other direction
+            if now >= until:
+                del self._hold[key]
+            elif key in want:
+                want[key] = None
+        # the budget goes first to removing quotes, then by fills per action (live 4 Dec):
+        # ETF > futures on a stock > X_DUAL with futures (ASML_DUAL) > other X_DUAL > index futures
+        order = sorted(want.items(), key=lambda kv: (kv[1] is not None, self._quote_rank(kv[0][0])))
+        for (inst, side), o in order:
             now = now_ns(exchange)
             if self._used(now) >= self.budget:
                 return

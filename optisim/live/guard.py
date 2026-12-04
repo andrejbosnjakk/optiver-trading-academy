@@ -5,11 +5,18 @@
 
 The strategy receives a SafeExchange: the normal Exchange API, except that order actions are
 refused locally (success=False, nothing sent) when they would
-  - exceed max_actions_per_s order actions in the last second (all instruments together), or
+  - exceed max_actions_per_s order actions in the last second (all instruments together), or more than
+    BURST_FRAC of that in the last BURST_MS (spreads a batch over the second: the exchange counts by
+    arrival, and a stalled batch arriving at once disconnected us at 23/s on 4 Dec), or
   - push the worst case (position + all open orders on that side + new volume) past +-max_pos, or
   - (inserts) put the limit price further from the current mid than PRICE_LIMIT_MARGIN times the
     instrument's price change limit, min(absolute, relative * mid) (5.0 / 10% on the competition
-    exchange); no book -> refused, the distance can't be checked.
+    exchange); no book -> refused, the distance can't be checked, or
+  - (inserts) cross one of our own resting or in-flight orders on the other side (the exchange rejects
+    a self-trade and may drop the connection).
+Remote calls (optibook client source): insert / amend / delete / delete_orders, and login + book
+subscriptions on every (re)connect; all counted here. get_positions, get_pnl, get_outstanding_orders,
+get_last_price_book, poll_new_trades, get_instruments and the social feed read local state (no request).
 A call that fails because we are disconnected is refused the same way instead of raising.
 
 Kill switch: when pnl (marked at mid; with loss_avg_s > 0 its average over the last loss_avg_s seconds,
@@ -34,6 +41,8 @@ Logs (CSV, flushed on every line so they can be downloaded mid-run), in log_dir:
   fills.csv    every own trade (from get_trade_history, deduplicated by trade_id)
   pnl.csv      pnl at mid and at last traded price, cash and positions, every pnl_every_s
   events.csv   connects, disconnects, kill switch
+  rate.csv     per second with any action: requests sent (incl. reconnects), refused by the local rate
+               limit, the budget, and the requests per instrument
   social.csv   every social media post (poll_new_social_media_feeds): recv_ns = when we polled it (at most
                check_every_ms after arrival), exch_ns = the exchange's timestamp, full post and meta_data.
                Passive: nothing trades on it.
@@ -139,6 +148,7 @@ class _Batch:
         self.s = safe
         self.items = []
         self.added = {}              # (instrument, side) -> volume inserted in this batch (worst case)
+        self.prices = []             # (instrument, side, price) inserted in this batch
         ex = safe._ex
         self.live = hasattr(ex, "_e") and hasattr(ex, "_wrapper")
 
@@ -148,12 +158,14 @@ class _Batch:
                                                 order_type=order_type))
         key = (instrument_id, side)
         check = lambda: (self.s._worst_case_error(instrument_id, side, volume + self.added.get(key, 0))
-                         or self.s._price_error(instrument_id, price))
+                         or self.s._price_error(instrument_id, price)
+                         or self.s._self_trade_error(instrument_id, side, price, self.prices))
         meta = ("insert", instrument_id, None, side, price, volume, order_type)
         p = self.s._submit(meta, lambda e: e.insert_order(instrument_id=instrument_id, price=price, volume=volume,
                                                           side=side, order_type=order_type), check)
         if p.fut is not None:
             self.added[key] = self.added.get(key, 0) + volume
+            self.prices.append((instrument_id, side, price))
             self.items.append(p)
         return p
 
@@ -175,6 +187,7 @@ class _Batch:
     def delete(self, instrument_id, *, order_id):
         if not self.live:
             return _Pending(self.s.delete_order(instrument_id, order_id=order_id))
+        self.s._inflight.pop(order_id, None)
         meta = ("delete", instrument_id, order_id, None, None, None, None)
         p = self.s._submit(meta, lambda e: e.delete_order(instrument_id, order_id), None)
         if p.fut is not None:
@@ -195,10 +208,17 @@ class _Batch:
             self.s._g._log_action(sent_ns, action, inst, oid, side, price, volume, otype, err is None, err,
                                   (time.perf_counter() - t0) * 1e3, trig)
             p.resp = r if r is not None else Refused(err)
+            if action == "insert" and err is None and otype == "limit":
+                self.s._inflight[oid] = (inst, side, price, time.time_ns())
         self.items = []
         self.added = {}
+        self.prices = []
         self.s._g._check_connection(self.s._ex)
 
+
+BURST_MS = 250                      # spreading window
+BURST_FRAC = 0.3                    # at most this share of the per-second budget inside any BURST_MS
+RECONNECT_REQUESTS = 3              # login + book subscriptions sent by connect()
 
 PRICE_LIMIT_MARGIN = 0.9            # we don't know the exchange's reference price exactly (mid vs last trade)
 DEFAULT_PRICE_CHANGE_LIMIT = (5.0, 0.10)
@@ -239,6 +259,7 @@ class SafeExchange:
         self._ex = exchange
         self._g = guard
         self._sent = deque()
+        self._inflight = {}          # order id -> (inst, side, price, ns): inserted, not yet in get_outstanding_orders
 
     def __getattr__(self, name):   # getters, sim_time_ns, ... go straight through
         return getattr(self._ex, name)
@@ -261,6 +282,7 @@ class SafeExchange:
             self._g._log_action(sent_ns, action, inst, oid, side, price, volume, otype, False, err, 0.0, trig)
             return _Pending(Refused(err))
         self._sent.append(sent_ns)
+        self._g._rate_count(sent_ns, meta[1])
         p = _Pending()
         p.meta = (sent_ns, time.perf_counter(), trig, meta)
         p.fut = asyncio.run_coroutine_threadsafe(coro_fn(self._ex._e), self._ex._wrapper.get_loop())
@@ -271,13 +293,38 @@ class SafeExchange:
         now = _clock(self._ex)
         while self._sent and self._sent[0] <= now - 1_000_000_000:
             self._sent.popleft()
-        return self._g.max_actions_per_s - len(self._sent)
+        cap = self._g.max_actions_per_s
+        burst = sum(1 for t in self._sent if t > now - BURST_MS * 1_000_000)
+        return min(cap - len(self._sent), math.ceil(BURST_FRAC * cap) - burst)
+
+    def count_requests(self, n):
+        """Requests sent outside the order API (connect: login + subscriptions)."""
+        now = _clock(self._ex)
+        for _ in range(n):
+            self._sent.append(now)
+        self._g._rate_count(now, "connect", n)
 
     def _price_error(self, instrument_id, price):
         defs = self._g._defs
         if defs is None:
             defs = self._g._defs = self._ex.get_instruments()
         return price_limit_error(self._ex.get_last_price_book(instrument_id), defs.get(instrument_id), price)
+
+    def _self_trade_error(self, instrument_id, side, price, batch_prices=()):
+        """The exchange rejects (and may disconnect on) an order that would trade with our own order:
+        resting ones, inserts whose order update has not arrived yet, and inserts in this batch."""
+        outstanding = self._ex.get_outstanding_orders(instrument_id)
+        now = time.time_ns()
+        for oid, v in list(self._inflight.items()):    # until the order update arrives (or 2 s)
+            if oid in outstanding or now - v[3] > 2_000_000_000:
+                del self._inflight[oid]
+        own = [(o.side, o.price) for o in outstanding.values()]
+        own += [(sd, px) for i, sd, px, _ in self._inflight.values() if i == instrument_id]
+        own += [(sd, px) for i, sd, px in batch_prices if i == instrument_id]
+        for sd, px in own:
+            if sd != side and (price >= px - 1e-9 if side == "bid" else price <= px + 1e-9):
+                return f"refused: would self-trade with own {sd} {px}"
+        return None
 
     def _worst_case_error(self, instrument_id, side, extra):
         pos = self._ex.get_positions().get(instrument_id, 0)
@@ -296,15 +343,18 @@ class SafeExchange:
         sent_ns = _clock(self._ex)
         if err is None:
             self._sent.append(sent_ns)
+            self._g._rate_count(sent_ns, instrument_id)
             try:
                 r = call()
-            except AssertionError as e:   # the client asserts when disconnected
-                r, err = None, f"failed: {e}"
+            except Exception as e:   # the client asserts when disconnected; remote errors raise
+                r, err = None, f"failed: {type(e).__name__}: {e}"
             if r is not None and not r.success:
                 err = r.error_reason
             if r is not None and getattr(r, "order_id", None) is not None:
                 order_id = r.order_id
             ok = err is None
+            if ok and action == "insert" and order_type == "limit":
+                self._inflight[order_id] = (instrument_id, side, price, time.time_ns())
         else:
             r, ok = None, False
         self._g._log_action(sent_ns, action, instrument_id, order_id, side, price, volume, order_type, ok, err,
@@ -320,7 +370,8 @@ class SafeExchange:
                         lambda: self._ex.insert_order(instrument_id, price=price, volume=volume, side=side,
                                                       order_type=order_type),
                         check=lambda: (self._worst_case_error(instrument_id, side, volume)
-                                       or self._price_error(instrument_id, price)),
+                                       or self._price_error(instrument_id, price)
+                                       or self._self_trade_error(instrument_id, side, price)),
                         side=side, price=price, volume=volume, order_type=order_type)
 
     def amend_order(self, instrument_id, *, order_id, volume):
@@ -337,6 +388,7 @@ class SafeExchange:
                         price=cur.price if cur else None, volume=volume)
 
     def delete_order(self, instrument_id, *, order_id):
+        self._inflight.pop(order_id, None)
         return self._do("delete", instrument_id,
                         lambda: self._ex.delete_order(instrument_id, order_id=order_id), order_id=order_id)
 
@@ -390,6 +442,9 @@ class Guard:
                            ["time_ns", "time_utc", "instrument_id", "side", "price", "volume", "order_id",
                             "trade_id"])
         self._events = _Csv(os.path.join(log_dir, "events.csv"), ["time_ns", "time_utc", "event", "detail"])
+        self._rate = _Csv(os.path.join(log_dir, "rate.csv"),
+                          ["second_ns", "time_utc", "sent", "refused_rate", "budget", "by_instrument"])
+        self._rate_sec, self._rate_n = None, {}
         self._social = _Csv(os.path.join(log_dir, "social.csv"),
                             ["recv_ns", "recv_utc", "exch_ns", "exch_utc", "post", "meta_data"])
         self._seen_posts = deque(maxlen=5000)   # (exchange ns, post): a fresh client after a reconnect may repeat
@@ -411,10 +466,30 @@ class Guard:
     def _log_action(self, t, action, inst, oid, side, price, volume, order_type, ok, err, call_ms,
                     trig=(None, None)):
         exch, recv = trig if trig else (None, None)
+        if not ok and err and err.startswith("refused: local rate"):
+            self._rate_count(t, inst, key="refused")
         self._actions.write([t, _utc(t), action, inst, oid, side, price, volume, order_type, ok, err,
                              round(call_ms, 3), exch,
                              None if recv is None else round((t - recv) / 1e3, 1),
                              None if exch is None else round((t - exch) / 1e3, 1)])
+
+    def _rate_count(self, t, inst, n=1, key="sent"):
+        """Per-second request counts for rate.csv (written when the next second starts)."""
+        sec = t // 1_000_000_000
+        if sec != self._rate_sec:
+            self._rate_flush()
+            self._rate_sec = sec
+        self._rate_n[(key, inst)] = self._rate_n.get((key, inst), 0) + n
+
+    def _rate_flush(self):
+        if self._rate_sec is None or not self._rate_n:
+            return
+        t = self._rate_sec * 1_000_000_000
+        sent = sum(v for (k, _), v in self._rate_n.items() if k == "sent")
+        refused = sum(v for (k, _), v in self._rate_n.items() if k == "refused")
+        by = " ".join(f"{i}={v}" for (k, i), v in sorted(self._rate_n.items(), key=lambda kv: -kv[1]) if k == "sent")
+        self._rate.write([t, _utc(t), sent, refused, self.max_actions_per_s, by])
+        self._rate_n = {}
 
     def _event(self, ex, event, detail=""):
         t = _clock(ex)
@@ -570,6 +645,8 @@ class Guard:
                 pass
         self.exchange = new
         self.safe._ex = new
+        self.safe._inflight = {}
+        self.safe.count_requests(RECONNECT_REQUESTS)
         if self.feed is not None:
             self.feed.attach(new)
         self._reconnect_wait_s = 1.0
@@ -659,4 +736,5 @@ class Guard:
             self._next_pnl_ns = 0          # force a final pnl snapshot
             self._pnl_check(exchange, _clock(exchange))
             self._event(exchange, "stopped", "timed out with work left" if busy else "clean")
+            self._rate_flush()
             self.stopped = True

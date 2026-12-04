@@ -4,7 +4,7 @@
 
 pnl rate, per-module edge (engine modules.csv: edge vs fair at fill; hedge cost per group), % time best per
 quoted instrument and bandit floors chosen (epochs.csv), react_us / exch_to_send_us percentiles
-(actions.csv), hedge reversal rate (hedges.csv: share of hedges whose direction is opposite to the
+(actions.csv), max requests in any 1 s window and requests per instrument, hedge reversal rate (hedges.csv: share of hedges whose direction is opposite to the
 previous hedge in the same group within --reversal-s seconds), the index makers' offset from the
 stock-based fair over time (engine offsets.csv) with its jumps, and the social media posts (social.csv)
 within --news-window-s of each jump.
@@ -68,6 +68,24 @@ def main(argv=None):
             x = pd.to_numeric(sent[c], errors="coerce").dropna()
             if len(x):
                 print(f"  {c}: " + ", ".join(f"p{int(p * 100)} {x.quantile(p):.0f}" for p in q))
+        # requests that reached the exchange: everything not refused locally (failed ones were sent too),
+        # plus login + subscriptions per reconnect (RECONNECT_REQUESTS in guard.py)
+        out = act[~act.error.fillna("").astype(str).str.startswith("refused")]
+        t = out.time_ns.astype("int64").tolist()
+        ev = read(d, "events.csv")
+        if ev is not None:
+            t += [int(x) for x in ev[ev.event == "reconnected"].time_ns for _ in range(3)]
+        t = pd.Series(sorted(t)).values
+        if len(t):
+            n = t.searchsorted(t, side="right") - t.searchsorted(t - 1_000_000_000, side="left")
+            print(f"  requests: max {n.max()} in any 1 s window (all calls incl. reconnects); "
+                  f"windows at >= 20: {(n >= 20).sum()}, > 25: {(n > 25).sum()}")
+        kind = out.action.where(out.order_type.fillna("") != "ioc", "ioc")
+        print("\nrequests per instrument:")
+        print(pd.crosstab(out.instrument_id.fillna("-"), kind, margins=True, margins_name="all").to_string())
+        st = act.error.fillna("").astype(str)
+        print(f"  refused: rate {st.str.startswith('refused: local rate').sum()}, "
+              f"self-trade {st.str.contains('self-trade').sum()}, worst case {st.str.contains('worst case').sum()}")
 
     h = read(d, "hedges.csv")
     if h is not None and len(h):
