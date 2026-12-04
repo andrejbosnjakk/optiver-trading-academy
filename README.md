@@ -23,6 +23,34 @@ optisim/
 Usage details: [optisim/README.md](optisim/README.md). Market data, run output, live logs and the
 course workspace are **not** in git (see `.gitignore`).
 
+## Getting started (team)
+
+1. Python 3.11+, then `pip install numpy pandas pyarrow` (`optibook` only in the course cloud).
+2. Market data: download the archives from the GitHub release **data-2026-12-04** (Releases, right of the
+   file list; private like the repo) into the repo root and unpack the ones you need:
+
+   | archive | unpacks to | contents |
+   |---|---|---|
+   | `comp2.tar.gz` | `comp2/` | competition exchange after its 1 Dec restart, 3 Dec 03:49–15:49 UTC, all instruments except options (**the current backtest set**) |
+   | `comp.tar.gz` | `comp/` | competition exchange, 27 Nov 08:00–12:53, all instruments |
+   | `lean.tar.gz` | `lean/` | ASML(+DUAL), SAP(+DUAL), 25 Nov 16:08 – 26 Nov 18:46 |
+   | `fut.tar.gz` | `fut/` | stocks, duals, futures, ETF, 26 Nov 14:00 – 27 Nov 08:30 |
+   | `dump.tar.gz` | `optibook_dump/` | raw Optibook history (all instruments incl. options, 25–26 Nov); `python -m optisim.convert_dump` builds `dump/` and, with `fut/`, `combined/` |
+
+   ```
+   tar xzf comp2.tar.gz
+   ```
+3. Check it works: `python optisim/tests/test_rebuild.py`, then a backtest, e.g.
+   ```
+   python -m optisim.backtest --strategy optisim.strategies.do_nothing:DoNothing --run-name smoke --data-dir comp2 --start "2026-12-03 11:00" --end "2026-12-03 11:10"
+   ```
+   Output in `runs/smoke/` (see optisim/README.md). The comp2 strategy comparisons: `optisim/experiments/cmp_comp2.py`.
+4. New data from the exchange: in the devenv run `optisim/live/pull_data.py` (instructions at its top),
+   download `dump.tar.gz`, unpack, `python -m optisim.convert_dump`. `optisim/live/dump_instruments.py` writes
+   the instrument definitions (`instruments.json`).
+5. Live: the `deploy_live*` bundles are built from `optisim/strategies/fv_engine.py` + `optisim/live/*.py`
+   (flat files, no optisim imports); the run command is in section 4.
+
 ---
 
 ## 1. The simulator
