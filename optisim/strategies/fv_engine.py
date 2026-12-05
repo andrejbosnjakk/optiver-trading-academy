@@ -1004,6 +1004,8 @@ class FVEngine:
         self._inflight = {}                  # instrument -> (order id, sent ns) of the last hedge IOC
         self._quotes = {}                    # (instrument, side) -> order id
         self._quote_px = {}                  # quote order id -> price (the order update may not be in yet)
+        self._quote_left = {}                # quote order id -> lots not yet filled (a fully filled quote is gone,
+                                             # even before its order update; it must not block its own hedge)
         self._hold = {}                      # (instrument, side) -> ns until which we do not quote it
         self._foreign = defaultdict(float)   # group-leg lots owed for other modules' hedges (index, pcp)
         self._resid_since = {}               # group -> (first ns a residual delta was seen)
@@ -1206,6 +1208,11 @@ class FVEngine:
                     if self.fill_log is not None:
                         self.fill_log.append((now, n, "hedge", q, tr.price, f))
                 elif tr.order_id in self._take_plans:
+                    if tr.order_id in self._quote_left:
+                        self._quote_left[tr.order_id] -= tr.volume
+                        if self._quote_left[tr.order_id] <= 0:
+                            self._quote_left.pop(tr.order_id)
+                            self._quote_px.pop(tr.order_id, None)
                     module, plans, group = self._take_plans[tr.order_id]
                     self.stats[module]["fills"] += 1
                     self.stats[module]["lots"] += abs(q)
@@ -1279,6 +1286,7 @@ class FVEngine:
         (exchange restart), hedges owed for the old positions must not be sent."""
         self._quotes.clear()
         self._quote_px.clear()
+        self._quote_left.clear()
         self._inflight.clear()
         self._hold.clear()
         self._pc = None
@@ -1519,7 +1527,7 @@ class FVEngine:
 
     def _maintain_quotes(self, exchange, ctx, opps):
         batch, inserts = self._batch(exchange), []
-        self._batch_new = {}
+        self._batch_new, self._batch_sizes = {}, {}
         try:
             self._queue_quotes(exchange, ctx, opps, batch, inserts)
         finally:
@@ -1531,6 +1539,7 @@ class FVEngine:
             if r.success:
                 self._quotes[key] = r.order_id
                 self._quote_px[r.order_id] = o.price
+                self._quote_left[r.order_id] = self._batch_sizes.get(key, 0)
                 self._take_plans[r.order_id] = (o.module, o.plans, o.group)
 
     def _quote_rank(self, inst):
@@ -1611,6 +1620,8 @@ class FVEngine:
                     if size != cur.volume:
                         self._sent.append(now)
                         batch.amend(inst, order_id=oid, volume=size)
+                        if oid in self._quote_left:   # amend sets the remaining volume
+                            self._quote_left[oid] = size
                 continue
             if cur:
                 size = min(size, int(self._capacity(inst, side)))   # counts the old quote as if it fills
@@ -1621,5 +1632,6 @@ class FVEngine:
                     continue
             self._sent.append(now)
             self._batch_new[(inst, side)] = size
+            self._batch_sizes[(inst, side)] = size
             inserts.append(((inst, side), o, batch.insert(inst, price=o.price, volume=size, side=side,
                                                           order_type="limit")))

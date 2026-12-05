@@ -218,6 +218,7 @@ class _Batch:
 
 BURST_MS = 250                      # spreading window
 BURST_FRAC = 0.3                    # at most this share of the per-second budget inside any BURST_MS
+INFLIGHT_MS = 300                   # an insert's order update arrives within ~25 ms (call_ms p99 live)
 RECONNECT_REQUESTS = 3              # login + book subscriptions sent by connect()
 
 PRICE_LIMIT_MARGIN = 0.9            # we don't know the exchange's reference price exactly (mid vs last trade)
@@ -315,8 +316,10 @@ class SafeExchange:
         resting ones, inserts whose order update has not arrived yet, and inserts in this batch."""
         outstanding = self._ex.get_outstanding_orders(instrument_id)
         now = time.time_ns()
-        for oid, v in list(self._inflight.items()):    # until the order update arrives (or 2 s)
-            if oid in outstanding or now - v[3] > 2_000_000_000:
+        # until the order update arrives, or INFLIGHT_MS: an order that filled completely never shows up as
+        # outstanding (live 4 Dec: a 2 s wait blocked the hedges of fully filled quotes 8,500 times)
+        for oid, v in list(self._inflight.items()):
+            if oid in outstanding or now - v[3] > INFLIGHT_MS * 1_000_000:
                 del self._inflight[oid]
         own = [(o.side, o.price) for o in outstanding.values()]
         own += [(sd, px) for i, sd, px, _ in self._inflight.values() if i == instrument_id]

@@ -63,6 +63,10 @@ def test_self_trade_inflight():
     assert s._self_trade_error("ETF", "bid", 41.3) is not None
     assert 7 not in s._inflight
     assert s._self_trade_error("ETF", "ask", 41.0, [("ETF", "bid", 41.0)]) is not None   # same batch
+    # an order that filled completely never appears as outstanding: forgotten after INFLIGHT_MS
+    import optisim.live.guard as gm
+    s._inflight[8] = ("FUT", "ask", 60.0, time.time_ns() - (gm.INFLIGHT_MS + 1) * 1_000_000)
+    assert s._self_trade_error("FUT", "bid", 60.1) is None
 
 
 def test_requote():
