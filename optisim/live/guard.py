@@ -5,15 +5,28 @@
 
 The strategy receives a SafeExchange: the normal Exchange API, except that order actions are
 refused locally (success=False, nothing sent) when they would
-  - exceed max_actions_per_s order actions in the last second (all instruments together), or
-  - push the worst case (position + all open orders on that side + new volume) past +-max_pos.
+  - exceed max_actions_per_s order actions in the last second (all instruments together), or more than
+    BURST_FRAC of that in the last BURST_MS (spreads a batch over the second: the exchange counts by
+    arrival, and a stalled batch arriving at once disconnected us at 23/s on 4 Dec), or
+  - push the worst case (position + all open orders on that side + new volume) past +-max_pos, or
+  - (inserts) put the limit price further from the current mid than PRICE_LIMIT_MARGIN times the
+    instrument's price change limit, min(absolute, relative * mid) (5.0 / 10% on the competition
+    exchange); no book -> refused, the distance can't be checked, or
+  - (inserts) cross one of our own resting or in-flight orders on the other side (the exchange rejects
+    a self-trade and may drop the connection).
+Remote calls (optibook client source): insert / amend / delete / delete_orders, and login + book
+subscriptions on every (re)connect; all counted here. get_positions, get_pnl, get_outstanding_orders,
+get_last_price_book, poll_new_trades, get_instruments and the social feed read local state (no request).
 A call that fails because we are disconnected is refused the same way instead of raising.
 
-Kill switch: when pnl (marked at mid) falls more than max_loss below its peak, when we have been
-disconnected max_disconnects times, when the strategy raises, or when duration_s has passed, the
+Kill switch: when pnl (marked at mid; with loss_avg_s > 0 its average over the last loss_avg_s seconds,
+peak included, so a jump in one mid cannot trigger it) falls more than max_loss below its peak, when we
+have been disconnected max_disconnects times, when the strategy raises, or when duration_s has passed, the
 guard stops calling the strategy, cancels all orders, closes every group imbalance
-(X + X_DUAL + futures on X * exp(0.03 tau)) with IOCs in X or X_DUAL, and sets .stopped. Shutdown actions obey the same rate limit,
-so they may take a few loops; it gives up after shutdown_timeout_s.
+(X + X_DUAL + futures on X * exp(0.03 tau)) with IOCs in X or X_DUAL, and the OB5X group
+(ETF * multiplier + index futures * exp(0.03 tau)) with IOCs in the index future with most room, and sets
+.stopped. Shutdown actions obey the same rate limit, so they may take a few loops; it gives up after
+shutdown_timeout_s.
 
 Speed (live): the runner wakes the guard on every info-feed message (EventFeed), and the strategy can
 send several order actions at once without waiting for each reply (SafeExchange.batch(): the coroutines
@@ -28,6 +41,11 @@ Logs (CSV, flushed on every line so they can be downloaded mid-run), in log_dir:
   fills.csv    every own trade (from get_trade_history, deduplicated by trade_id)
   pnl.csv      pnl at mid and at last traded price, cash and positions, every pnl_every_s
   events.csv   connects, disconnects, kill switch
+  rate.csv     per second with any action: requests sent (incl. reconnects), refused by the local rate
+               limit, the budget, and the requests per instrument
+  social.csv   every social media post (poll_new_social_media_feeds): recv_ns = when we polled it (at most
+               check_every_ms after arrival), exch_ns = the exchange's timestamp, full post and meta_data.
+               Passive: nothing trades on it.
 
 Standalone file (no optisim imports): copy it next to live_runner.py in the cloud.
 """
@@ -130,6 +148,7 @@ class _Batch:
         self.s = safe
         self.items = []
         self.added = {}              # (instrument, side) -> volume inserted in this batch (worst case)
+        self.prices = []             # (instrument, side, price) inserted in this batch
         ex = safe._ex
         self.live = hasattr(ex, "_e") and hasattr(ex, "_wrapper")
 
@@ -138,12 +157,15 @@ class _Batch:
             return _Pending(self.s.insert_order(instrument_id, price=price, volume=volume, side=side,
                                                 order_type=order_type))
         key = (instrument_id, side)
-        check = lambda: self.s._worst_case_error(instrument_id, side, volume + self.added.get(key, 0))
+        check = lambda: (self.s._worst_case_error(instrument_id, side, volume + self.added.get(key, 0))
+                         or self.s._price_error(instrument_id, price)
+                         or self.s._self_trade_error(instrument_id, side, price, self.prices))
         meta = ("insert", instrument_id, None, side, price, volume, order_type)
         p = self.s._submit(meta, lambda e: e.insert_order(instrument_id=instrument_id, price=price, volume=volume,
                                                           side=side, order_type=order_type), check)
         if p.fut is not None:
             self.added[key] = self.added.get(key, 0) + volume
+            self.prices.append((instrument_id, side, price))
             self.items.append(p)
         return p
 
@@ -165,6 +187,7 @@ class _Batch:
     def delete(self, instrument_id, *, order_id):
         if not self.live:
             return _Pending(self.s.delete_order(instrument_id, order_id=order_id))
+        self.s._inflight.pop(order_id, None)
         meta = ("delete", instrument_id, order_id, None, None, None, None)
         p = self.s._submit(meta, lambda e: e.delete_order(instrument_id, order_id), None)
         if p.fut is not None:
@@ -185,9 +208,44 @@ class _Batch:
             self.s._g._log_action(sent_ns, action, inst, oid, side, price, volume, otype, err is None, err,
                                   (time.perf_counter() - t0) * 1e3, trig)
             p.resp = r if r is not None else Refused(err)
+            if action == "insert" and err is None and otype == "limit":
+                self.s._inflight[oid] = (inst, side, price, time.time_ns())
         self.items = []
         self.added = {}
+        self.prices = []
         self.s._g._check_connection(self.s._ex)
+
+
+BURST_MS = 250                      # spreading window
+BURST_FRAC = 0.3                    # at most this share of the per-second budget inside any BURST_MS
+RECONNECT_REQUESTS = 3              # login + book subscriptions sent by connect()
+
+PRICE_LIMIT_MARGIN = 0.9            # we don't know the exchange's reference price exactly (mid vs last trade)
+DEFAULT_PRICE_CHANGE_LIMIT = (5.0, 0.10)
+
+
+def price_change_limit(definition):
+    """(absolute, relative) from an instrument definition's price_change_limit, else the default."""
+    pcl = getattr(definition, "price_change_limit", None)
+    a, r = getattr(pcl, "absolute_change", None), getattr(pcl, "relative_change", None)
+    return (a if a else DEFAULT_PRICE_CHANGE_LIMIT[0], r if r else DEFAULT_PRICE_CHANGE_LIMIT[1])
+
+
+def price_limit_error(book, definition, price):
+    """None if 'price' is within the margin of the price change limit around the book's mid (one side
+    only: that side's best price), else the reason."""
+    bids, asks = (book.bids, book.asks) if book is not None else ([], [])
+    if bids and asks:
+        ref = (bids[0].price + asks[0].price) / 2
+    elif bids or asks:
+        ref = (bids or asks)[0].price
+    else:
+        return "refused: no book to check the price change limit"
+    lim_abs, lim_rel = price_change_limit(definition)
+    allowed = PRICE_LIMIT_MARGIN * min(lim_abs, lim_rel * ref)
+    if abs(price - ref) > allowed:
+        return f"refused: price {price} is {abs(price - ref):.2f} from mid {ref:.2f} (allowed {allowed:.2f})"
+    return None
 
 
 # words in a failed login's error that mean we are blocked; the exact optibook text is not known
@@ -201,6 +259,7 @@ class SafeExchange:
         self._ex = exchange
         self._g = guard
         self._sent = deque()
+        self._inflight = {}          # order id -> (inst, side, price, ns): inserted, not yet in get_outstanding_orders
 
     def __getattr__(self, name):   # getters, sim_time_ns, ... go straight through
         return getattr(self._ex, name)
@@ -223,6 +282,7 @@ class SafeExchange:
             self._g._log_action(sent_ns, action, inst, oid, side, price, volume, otype, False, err, 0.0, trig)
             return _Pending(Refused(err))
         self._sent.append(sent_ns)
+        self._g._rate_count(sent_ns, meta[1])
         p = _Pending()
         p.meta = (sent_ns, time.perf_counter(), trig, meta)
         p.fut = asyncio.run_coroutine_threadsafe(coro_fn(self._ex._e), self._ex._wrapper.get_loop())
@@ -233,7 +293,38 @@ class SafeExchange:
         now = _clock(self._ex)
         while self._sent and self._sent[0] <= now - 1_000_000_000:
             self._sent.popleft()
-        return self._g.max_actions_per_s - len(self._sent)
+        cap = self._g.max_actions_per_s
+        burst = sum(1 for t in self._sent if t > now - BURST_MS * 1_000_000)
+        return min(cap - len(self._sent), math.ceil(BURST_FRAC * cap) - burst)
+
+    def count_requests(self, n):
+        """Requests sent outside the order API (connect: login + subscriptions)."""
+        now = _clock(self._ex)
+        for _ in range(n):
+            self._sent.append(now)
+        self._g._rate_count(now, "connect", n)
+
+    def _price_error(self, instrument_id, price):
+        defs = self._g._defs
+        if defs is None:
+            defs = self._g._defs = self._ex.get_instruments()
+        return price_limit_error(self._ex.get_last_price_book(instrument_id), defs.get(instrument_id), price)
+
+    def _self_trade_error(self, instrument_id, side, price, batch_prices=()):
+        """The exchange rejects (and may disconnect on) an order that would trade with our own order:
+        resting ones, inserts whose order update has not arrived yet, and inserts in this batch."""
+        outstanding = self._ex.get_outstanding_orders(instrument_id)
+        now = time.time_ns()
+        for oid, v in list(self._inflight.items()):    # until the order update arrives (or 2 s)
+            if oid in outstanding or now - v[3] > 2_000_000_000:
+                del self._inflight[oid]
+        own = [(o.side, o.price) for o in outstanding.values()]
+        own += [(sd, px) for i, sd, px, _ in self._inflight.values() if i == instrument_id]
+        own += [(sd, px) for i, sd, px in batch_prices if i == instrument_id]
+        for sd, px in own:
+            if sd != side and (price >= px - 1e-9 if side == "bid" else price <= px + 1e-9):
+                return f"refused: would self-trade with own {sd} {px}"
+        return None
 
     def _worst_case_error(self, instrument_id, side, extra):
         pos = self._ex.get_positions().get(instrument_id, 0)
@@ -252,15 +343,18 @@ class SafeExchange:
         sent_ns = _clock(self._ex)
         if err is None:
             self._sent.append(sent_ns)
+            self._g._rate_count(sent_ns, instrument_id)
             try:
                 r = call()
-            except AssertionError as e:   # the client asserts when disconnected
-                r, err = None, f"failed: {e}"
+            except Exception as e:   # the client asserts when disconnected; remote errors raise
+                r, err = None, f"failed: {type(e).__name__}: {e}"
             if r is not None and not r.success:
                 err = r.error_reason
             if r is not None and getattr(r, "order_id", None) is not None:
                 order_id = r.order_id
             ok = err is None
+            if ok and action == "insert" and order_type == "limit":
+                self._inflight[order_id] = (instrument_id, side, price, time.time_ns())
         else:
             r, ok = None, False
         self._g._log_action(sent_ns, action, instrument_id, order_id, side, price, volume, order_type, ok, err,
@@ -275,7 +369,9 @@ class SafeExchange:
         return self._do("insert", instrument_id,
                         lambda: self._ex.insert_order(instrument_id, price=price, volume=volume, side=side,
                                                       order_type=order_type),
-                        check=lambda: self._worst_case_error(instrument_id, side, volume),
+                        check=lambda: (self._worst_case_error(instrument_id, side, volume)
+                                       or self._price_error(instrument_id, price)
+                                       or self._self_trade_error(instrument_id, side, price)),
                         side=side, price=price, volume=volume, order_type=order_type)
 
     def amend_order(self, instrument_id, *, order_id, volume):
@@ -292,6 +388,7 @@ class SafeExchange:
                         price=cur.price if cur else None, volume=volume)
 
     def delete_order(self, instrument_id, *, order_id):
+        self._inflight.pop(order_id, None)
         return self._do("delete", instrument_id,
                         lambda: self._ex.delete_order(instrument_id, order_id=order_id), order_id=order_id)
 
@@ -310,7 +407,7 @@ class SafeExchange:
 class Guard:
     def __init__(self, strategy, max_pos=30, max_loss=500.0, max_disconnects=2, max_actions_per_s=20,
                  log_dir="logs", pnl_every_s=1.0, hedge_slack=0.02, duration_s=None, shutdown_timeout_s=10.0,
-                 exchange_factory=None, check_every_ms=100):
+                 exchange_factory=None, check_every_ms=100, loss_avg_s=0.0):
         """exchange_factory: callable returning a new, unconnected Exchange. If given, every reconnect
         uses a fresh client (a dropped client can keep stale state); if None, the same one reconnects."""
         self.strategy = strategy
@@ -324,6 +421,10 @@ class Guard:
         self._reconnect_wait_s = 1.0
         self.max_pos = max_pos
         self.max_loss = max_loss
+        self._defs = None                # instrument definitions (price change limits), fetched once
+        self.loss_avg_ns = int(loss_avg_s * 1e9)
+        self._pnl_win = deque()          # (ns, pnl) over the last loss_avg_s
+        self.avg_pnl = None
         self.max_disconnects = max_disconnects
         self.max_actions_per_s = max_actions_per_s
         self.pnl_every_ns = int(pnl_every_s * 1e9)
@@ -341,6 +442,12 @@ class Guard:
                            ["time_ns", "time_utc", "instrument_id", "side", "price", "volume", "order_id",
                             "trade_id"])
         self._events = _Csv(os.path.join(log_dir, "events.csv"), ["time_ns", "time_utc", "event", "detail"])
+        self._rate = _Csv(os.path.join(log_dir, "rate.csv"),
+                          ["second_ns", "time_utc", "sent", "refused_rate", "budget", "by_instrument"])
+        self._rate_sec, self._rate_n = None, {}
+        self._social = _Csv(os.path.join(log_dir, "social.csv"),
+                            ["recv_ns", "recv_utc", "exch_ns", "exch_utc", "post", "meta_data"])
+        self._seen_posts = deque(maxlen=5000)   # (exchange ns, post): a fresh client after a reconnect may repeat
         self._pnl = None   # opened at the first snapshot, when the instrument list is known
 
         self.safe = None
@@ -359,10 +466,30 @@ class Guard:
     def _log_action(self, t, action, inst, oid, side, price, volume, order_type, ok, err, call_ms,
                     trig=(None, None)):
         exch, recv = trig if trig else (None, None)
+        if not ok and err and err.startswith("refused: local rate"):
+            self._rate_count(t, inst, key="refused")
         self._actions.write([t, _utc(t), action, inst, oid, side, price, volume, order_type, ok, err,
                              round(call_ms, 3), exch,
                              None if recv is None else round((t - recv) / 1e3, 1),
                              None if exch is None else round((t - exch) / 1e3, 1)])
+
+    def _rate_count(self, t, inst, n=1, key="sent"):
+        """Per-second request counts for rate.csv (written when the next second starts)."""
+        sec = t // 1_000_000_000
+        if sec != self._rate_sec:
+            self._rate_flush()
+            self._rate_sec = sec
+        self._rate_n[(key, inst)] = self._rate_n.get((key, inst), 0) + n
+
+    def _rate_flush(self):
+        if self._rate_sec is None or not self._rate_n:
+            return
+        t = self._rate_sec * 1_000_000_000
+        sent = sum(v for (k, _), v in self._rate_n.items() if k == "sent")
+        refused = sum(v for (k, _), v in self._rate_n.items() if k == "refused")
+        by = " ".join(f"{i}={v}" for (k, i), v in sorted(self._rate_n.items(), key=lambda kv: -kv[1]) if k == "sent")
+        self._rate.write([t, _utc(t), sent, refused, self.max_actions_per_s, by])
+        self._rate_n = {}
 
     def _event(self, ex, event, detail=""):
         t = _clock(ex)
@@ -380,6 +507,26 @@ class Guard:
                 self._fills.write([ns, _utc(ns), tr.instrument_id, tr.side, tr.price, tr.volume, tr.order_id,
                                    tr.trade_id])
 
+    def _log_social(self, ex):
+        poll = getattr(ex, "poll_new_social_media_feeds", None)
+        if poll is None:
+            return
+        try:
+            posts = poll()
+        except Exception as e:            # logging must never stop trading
+            self._event(ex, "social_feed_error", f"{type(e).__name__}: {e}")
+            return
+        now = time.time_ns()
+        for p in posts or []:
+            ts = getattr(p, "timestamp", None)
+            ns = int(ts.timestamp() * 1e9) if ts is not None else None
+            key = (ns, p.post)
+            if key in self._seen_posts:
+                continue
+            self._seen_posts.append(key)
+            self._social.write([now, _utc(now), ns, None if ns is None else _utc(ns), p.post,
+                                getattr(p, "meta_data", "")])
+
     def _mids(self, ex):
         mids = {}
         for inst in ex.get_positions():
@@ -393,21 +540,30 @@ class Guard:
         if pnl is None:
             return
         self.last_pnl = pnl
-        self.peak_pnl = pnl if self.peak_pnl is None else max(self.peak_pnl, pnl)
+        judged = pnl
+        if self.loss_avg_ns > 0:
+            w = self._pnl_win
+            w.append((now, pnl))
+            while w[0][0] < now - self.loss_avg_ns:
+                w.popleft()
+            judged = self.avg_pnl = sum(v for _, v in w) / len(w)
+        self.peak_pnl = judged if self.peak_pnl is None else max(self.peak_pnl, judged)
         if now >= self._next_pnl_ns:
             self._next_pnl_ns = now + self.pnl_every_ns
             pc = ex.get_positions_and_cash()
             insts = sorted(pc)
             if self._pnl is None:
                 self._pnl = _Csv(os.path.join(self.log_dir, "pnl.csv"),
-                                 ["time_ns", "time_utc", "pnl_mid", "pnl_last_traded", "peak_pnl", "cash"]
+                                 ["time_ns", "time_utc", "pnl_mid", "pnl_last_traded", "peak_pnl", "cash", "pnl_avg"]
                                  + [f"pos_{i}" for i in insts])
             ltp = ex.get_pnl()
             self._pnl.write([now, _utc(now), round(pnl, 4), None if ltp is None else round(ltp, 4),
-                             round(self.peak_pnl, 4), round(sum(v["cash"] for v in pc.values()), 4)]
+                             round(self.peak_pnl, 4), round(sum(v["cash"] for v in pc.values()), 4),
+                             None if self.avg_pnl is None else round(self.avg_pnl, 4)]
                             + [pc[i]["volume"] for i in insts])
-        if pnl < self.peak_pnl - self.max_loss:
-            self._kill(ex, f"pnl {pnl:.2f} is more than {self.max_loss} below peak {self.peak_pnl:.2f}")
+        if judged < self.peak_pnl - self.max_loss:
+            what = f"{self.loss_avg_ns / 1e9:.0f} s average pnl" if self.loss_avg_ns > 0 else "pnl"
+            self._kill(ex, f"{what} {judged:.2f} is more than {self.max_loss} below peak {self.peak_pnl:.2f}")
 
     def _check_connection(self, ex):
         connected = ex.is_connected()
@@ -444,6 +600,7 @@ class Guard:
             self._kill(exchange, "duration reached")
         if self.kill_reason is not None:
             self._log_fills(exchange)
+            self._log_social(exchange)
             self._pnl_check(exchange, now)
             self._shutdown_step(exchange)
             return
@@ -458,6 +615,7 @@ class Guard:
         if now >= self._next_check_ns:
             self._next_check_ns = now + self.check_every_ns
             self._log_fills(exchange)
+            self._log_social(exchange)
             self._pnl_check(exchange, now)
 
     def _reconnect(self, old):
@@ -487,6 +645,15 @@ class Guard:
                 pass
         self.exchange = new
         self.safe._ex = new
+        self.safe._inflight = {}
+        self.safe.count_requests(RECONNECT_REQUESTS)
+        # pnl after a reconnect is not comparable with before: an exchange restart (4 Dec 15:28) comes back with
+        # an empty account (pnl 0), which the loss check read as a 264k drop. Rebase the peak and the average.
+        self.peak_pnl, self.avg_pnl = None, None
+        self._pnl_win.clear()
+        self._event(new, "pnl_rebased", f"positions after reconnect: {sum(1 for v in new.get_positions().values() if v)} non-zero")
+        if hasattr(self.strategy, "on_reconnect"):
+            self.strategy.on_reconnect(new)
         if self.feed is not None:
             self.feed.attach(new)
         self._reconnect_wait_s = 1.0
@@ -510,6 +677,38 @@ class Guard:
                 exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
                 imb += pos[n] * math.exp(0.03 * (exp.timestamp() - now_s) / (365 * 86400))
         return int(round(imb))
+
+    def _close_index_group(self, exchange):
+        """OB5X group: delta = ETF * multiplier + index futures * exp(0.03 tau); closed with an IOC in the
+        index future with most room, one tick through the best price. Returns True if an order was sent."""
+        pos = exchange.get_positions()
+        if not any(pos.values()):
+            return False
+        defs = exchange.get_instruments()
+        now_s = _clock(exchange) / 1e9
+        delta, futs = 0.0, {}
+        for n, d in defs.items():
+            t = getattr(d.instrument_type, "name", d.instrument_type)
+            if t == "INDEX_TRACKING_ETF":
+                delta += pos.get(n, 0) * d.etf_multiplier
+            elif t == "INDEX_FUTURE":
+                exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
+                futs[n] = math.exp(0.03 * (exp.timestamp() - now_s) / (365 * 86400))
+                delta += pos.get(n, 0) * futs[n]
+        if not futs or abs(delta) < 1:
+            return False
+        side = "ask" if delta > 0 else "bid"
+        room = {f: self.max_pos + pos.get(f, 0) if side == "ask" else self.max_pos - pos.get(f, 0) for f in futs}
+        f = max(room, key=room.get)
+        vol = min(int(round(abs(delta) / futs[f])), room[f])
+        book = exchange.get_last_price_book(f)
+        lv = (book.bids if side == "ask" else book.asks) if book else None
+        if not lv or vol <= 0:
+            return False
+        tick = defs[f].tick_size
+        px = lv[0].price - tick if side == "ask" else lv[0].price + tick
+        self.safe.insert_order(f, price=round(px, 2), volume=vol, side=side, order_type="ioc")
+        return True
 
     def _shutdown_step(self, exchange):
         """Cancel all orders, then close pair imbalances in X. Called every loop until done."""
@@ -537,10 +736,12 @@ class Guard:
                 if lv and vol > 0:
                     px = lv[0].price - self.slack if side == "ask" else lv[0].price + self.slack
                     ex.insert_order(h, price=round(px, 2), volume=vol, side=side, order_type="ioc")
+            busy = self._close_index_group(exchange) or busy
         timed_out = _clock(exchange) - self._kill_started_ns > self.shutdown_timeout_ns
         if not busy or timed_out:
             self._log_fills(exchange)
             self._next_pnl_ns = 0          # force a final pnl snapshot
             self._pnl_check(exchange, _clock(exchange))
             self._event(exchange, "stopped", "timed out with work left" if busy else "clean")
+            self._rate_flush()
             self.stopped = True

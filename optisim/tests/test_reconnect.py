@@ -39,4 +39,22 @@ g = run("login failed: user is blacklisted")
 assert g.stopped and g.kill_reason == "blacklisted"
 g = run("timeout")   # first fresh client fails, retried later with another fresh one
 assert not g.stopped and g.exchange.is_connected() and g._reconnect_wait_s == 1.0
+
+# exchange restart (4 Dec 15:28): pnl was at a high peak, the fresh account comes back at 0 -> no kill switch
+class Rich(Fake):
+    def get_pnl(self, valuations=None): return 260000.0
+class Strat2(Strat):
+    def __init__(self): super().__init__(); self.reconnects = 0
+    def on_reconnect(self, ex): self.reconnects += 1
+first = Rich(); first.connect()
+g = Guard(Strat2(), log_dir=tempfile.mkdtemp(), max_disconnects=5, max_loss=1500, loss_avg_s=20,
+          exchange_factory=lambda: Fake())
+g.on_tick(first)
+assert g.peak_pnl == 260000.0
+first.connected = False
+g._next_reconnect_ns = 0
+g.on_tick(first)
+g._next_check_ns = 0
+g.on_tick(g.exchange)
+assert g.kill_reason is None and not g.stopped and g.peak_pnl == 0.0 and g.strategy.reconnects == 1, g.kill_reason
 print("reconnect tests ok")

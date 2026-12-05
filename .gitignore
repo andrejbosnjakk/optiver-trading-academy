@@ -4,6 +4,8 @@ dump/
 fut/
 combined/
 comp/
+comp2/
+comp2.part_*
 optibook_dump/
 *.tar.gz
 fut.part_*

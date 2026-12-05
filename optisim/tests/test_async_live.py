@@ -45,6 +45,10 @@ class FakeExchange:
     def insert_order(self, inst, *, price, volume, side, order_type="limit"):
         return self._run(self._e.insert_order(instrument_id=inst, price=price, volume=volume, side=side, order_type=order_type))
     def get_positions(self): return {}
+    def get_instruments(self): return {}          # no definitions: the guard's default price change limit
+    def get_last_price_book(self, i):              # a book around the test's price (guard price check)
+        lv = lambda p: [types.SimpleNamespace(price=p, volume=1)]
+        return types.SimpleNamespace(bids=lv(0.99), asks=lv(1.01))
     def get_outstanding_orders(self, i): return {}
     def get_trade_history(self, i): return []
     def get_pnl(self, valuations=None): return 0.0
