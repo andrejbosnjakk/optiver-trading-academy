@@ -461,6 +461,7 @@ class Guard:
         self._start_ns = None
         self._next_pnl_ns = 0
         self._kill_started_ns = None
+        self._flatten_sent = {}
 
     # ---- logging ----
     def _log_action(self, t, action, inst, oid, side, price, volume, order_type, ok, err, call_ms,
@@ -665,10 +666,10 @@ class Guard:
         insts = set(ex.get_positions())
         return [(i[:-5], i) for i in insts if i.endswith("_DUAL") and i[:-5] in insts]
 
-    def _group_imbalance(self, ex, orig, dual):
+    def _group_imbalance(self, ex, orig, dual, option_delta=0.0):
         """Delta of X + X_DUAL + the futures on X (delta exp(0.03 * tau) per lot)."""
         pos = ex.get_positions()
-        imb = pos.get(orig, 0) + pos.get(dual, 0)
+        imb = pos.get(orig, 0) + pos.get(dual, 0) + option_delta
         defs = ex.get_instruments()
         now_s = _clock(ex) / 1e9
         for n, d in defs.items():
@@ -678,7 +679,7 @@ class Guard:
                 imb += pos[n] * math.exp(0.03 * (exp.timestamp() - now_s) / (365 * 86400))
         return int(round(imb))
 
-    def _close_index_group(self, exchange):
+    def _close_index_group(self, exchange, option_deltas=None):
         """OB5X group: delta = ETF * multiplier + index futures * exp(0.03 tau); closed with an IOC in the
         index future with most room, one tick through the best price. Returns True if an order was sent."""
         pos = exchange.get_positions()
@@ -687,14 +688,34 @@ class Guard:
         defs = exchange.get_instruments()
         now_s = _clock(exchange) / 1e9
         delta, futs = 0.0, {}
+        linear_by_index, futures_by_index = {}, {}
         for n, d in defs.items():
             t = getattr(d.instrument_type, "name", d.instrument_type)
+            index = getattr(d, "index_id", None)
             if t == "INDEX_TRACKING_ETF":
-                delta += pos.get(n, 0) * d.etf_multiplier
+                leg_delta = pos.get(n, 0) * d.etf_multiplier
             elif t == "INDEX_FUTURE":
                 exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
                 futs[n] = math.exp(0.03 * (exp.timestamp() - now_s) / (365 * 86400))
-                delta += pos.get(n, 0) * futs[n]
+                futures_by_index.setdefault(index, {})[n] = futs[n]
+                leg_delta = pos.get(n, 0) * futs[n]
+            else:
+                continue
+            delta += leg_delta
+            linear_by_index[index] = linear_by_index.get(index, 0.0) + leg_delta
+        if option_deltas and option_deltas.keys() & futures_by_index.keys():
+            busy = False
+            for index, futures in futures_by_index.items():
+                option_delta = option_deltas.get(index, 0.0)
+                if option_delta is None:
+                    busy = True
+                    continue
+                busy = self._send_index_hedge(exchange, defs, pos, futures, linear_by_index[index] + option_delta,
+                                              has_options=index in option_deltas) or busy
+            return busy
+        return self._send_index_hedge(exchange, defs, pos, futs, delta, has_options=False)
+
+    def _send_index_hedge(self, exchange, defs, pos, futs, delta, has_options):
         if not futs or abs(delta) < 1:
             return False
         side = "ask" if delta > 0 else "bid"
@@ -704,7 +725,7 @@ class Guard:
         book = exchange.get_last_price_book(f)
         lv = (book.bids if side == "ask" else book.asks) if book else None
         if not lv or vol <= 0:
-            return False
+            return has_options
         tick = defs[f].tick_size
         px = lv[0].price - tick if side == "ask" else lv[0].price + tick
         self.safe.insert_order(f, price=round(px, 2), volume=vol, side=side, order_type="ioc")
@@ -719,8 +740,19 @@ class Guard:
                 busy = True
                 ex.delete_orders(inst)
         if not busy:
-            for orig, dual in self._pairs(exchange):
-                imb = self._group_imbalance(exchange, orig, dual)
+            value_options = getattr(self.strategy, "shutdown_option_deltas", None)
+            option_deltas = value_options(exchange, exchange.get_positions()) if value_options else {}
+            pairs = self._pairs(exchange)
+            if option_deltas:
+                covered = {orig for orig, _ in pairs}
+                covered.update(getattr(d, "index_id", None) for d in exchange.get_instruments().values()
+                               if getattr(d.instrument_type, "name", d.instrument_type) == "INDEX_FUTURE")
+                busy = any(delta is None or group not in covered for group, delta in option_deltas.items())
+            for orig, dual in pairs:
+                option_delta = option_deltas.get(orig, 0.0)
+                if option_delta is None:
+                    continue
+                imb = self._group_imbalance(exchange, orig, dual, option_delta)
                 if imb == 0:
                     continue
                 busy = True
@@ -736,7 +768,32 @@ class Guard:
                 if lv and vol > 0:
                     px = lv[0].price - self.slack if side == "ask" else lv[0].price + self.slack
                     ex.insert_order(h, price=round(px, 2), volume=vol, side=side, order_type="ioc")
-            busy = self._close_index_group(exchange) or busy
+            busy = self._close_index_group(exchange, option_deltas) or busy
+            flatten = getattr(self.strategy, "shutdown_flatten_instruments", ())
+            defs = exchange.get_instruments() if flatten else {}
+            for inst in sorted(flatten):
+                pos = exchange.get_positions().get(inst, 0)
+                if not pos or inst not in defs:
+                    continue
+                busy = True
+                now = _clock(exchange)
+                if ex.rate_available() <= 0 or now < self._flatten_sent.get(inst, 0) + 200_000_000:
+                    continue
+                side = "ask" if pos > 0 else "bid"
+                book = exchange.get_last_price_book(inst)
+                if not book:
+                    continue
+                vol, price = 0, None
+                for level in book.bids if side == "ask" else book.asks:
+                    if price_limit_error(book, defs[inst], level.price):
+                        break
+                    vol += max(0, min(abs(pos) - vol, int(level.volume)))
+                    price = level.price
+                    if vol == abs(pos):
+                        break
+                if vol:
+                    self._flatten_sent[inst] = now
+                    ex.insert_order(inst, price=price, volume=vol, side=side, order_type="ioc")
         timed_out = _clock(exchange) - self._kill_started_ns > self.shutdown_timeout_ns
         if not busy or timed_out:
             self._log_fills(exchange)

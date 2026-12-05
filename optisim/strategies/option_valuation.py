@@ -52,7 +52,7 @@ def _index_expiry(d):
 
 
 class OptionValuation:
-    """Discover contracts from metadata. Each snapshot replaces the previous marks."""
+    """Discover contracts from metadata and price them once per book context."""
     def __init__(self, defs, volatility, default_rate):
         if not math.isfinite(volatility) or volatility <= 0:
             raise ValueError("option volatility must be finite and positive")
@@ -71,8 +71,10 @@ class OptionValuation:
                 self.sources[iid] = futures.get(_index_expiry(d), [])
         self.inputs = sorted(set(self.sources).union(s for src in self.sources.values() for s in src))
         self.rows = {}
+        self._context = None
 
-    def _mark(self, iid, ctx):
+    def mark(self, iid, ctx):
+        """Value a single contract from the supplied book and clock."""
         d = ctx.defs[iid]
         kind = _name(d.option_kind)
         rate = self.default_rate if d.interest_rate is None else d.interest_rate
@@ -114,5 +116,9 @@ class OptionValuation:
         return dict(row, status="no usable two-sided reference book")
 
     def snapshot(self, ctx):
-        self.rows = {iid: self._mark(iid, ctx) for iid in self.sources}
+        # Hedging and taking share a context. A newly captured context, including
+        # the one used for quoting after taking, always gets fresh marks.
+        if ctx is not self._context:
+            self.rows = {iid: self.mark(iid, ctx) for iid in self.sources}
+            self._context = ctx
         return self.rows

@@ -67,6 +67,33 @@ class OptionQuoteTests(unittest.TestCase):
             self.assertLessEqual(sum(now - 10**9 < ts <= now for ts in times), self.engine.budget)
         self.assertFalse(any(self.ex.violations.values()))
 
+    def test_asml_timing_uses_preceding_contract_and_withdraws_at_expiry(self):
+        source, target = "ASML_202703_050C", "ASML_202703_050P"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            write_books(path, OPTIONS + STOCKS + FUTURES)
+            file = path / "orders.parquet"
+            rows = pq.read_table(file).to_pylist()
+            rows.extend(dict(timestamp_ns=START + ms * 1_000_000, instrument_id=source, order_id=1000 + ms,
+                             price=1., volume=lots, side="bid", action="new", order_type="ioc")
+                        for ms, lots in ((1, 10), (10, 48), (100, 48)))
+            pq.write_table(pa.Table.from_pylist(rows), file)
+            self.ex = SimExchange(load_events(path), latency_ms=0)
+        settings = {"underlying": "ASML", "sweep_window_ms": [15, 75]}
+        self.engine = FVEngine(modules={"option_mm": settings})
+        for ms in (0, 5, 10, 24):
+            self.advance(ms)
+            self.assertEqual(self.engine._quotes, {})
+        self.advance(25)
+        self.assertEqual(set(self.engine._quotes), {(target, "bid"), (target, "ask")})
+        self.assertTrue(all(iid.startswith("ASML_") for iid in self.engine.option_valuation.sources))
+        self.advance(85)
+        self.assertEqual(self.ex.get_outstanding_orders(target), {})
+        # A buffered event that is already stale must not open another window.
+        self.advance(185)
+        self.assertEqual(self.engine._quotes, {})
+        self.assertEqual(self.engine.option_mm.sweep_signals, 1)
+
     def test_refused_cancel_is_retried(self):
         self.advance(0)
         iid, side = next(iter(self.engine._quotes))

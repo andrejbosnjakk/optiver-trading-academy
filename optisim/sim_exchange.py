@@ -18,7 +18,8 @@ from .common_types import Order, OrderStatus, PriceBook, PriceVolume, Trade, Tra
 from .data import AMENDED, ASK, BID, CANCELLED, FILL, NEW, PARTIAL_FILL, SIDE_NAMES, SIDES, TRADE, from_ticks
 from .exchange_responses import AmendOrderResponse, DeleteOrderResponse, InsertOrderResponse
 from .common_types import InstrumentType
-from .instruments import definitions
+from .instruments import INTEREST_RATE, definitions
+from .strategies.option_valuation import OptionValuation
 
 # Exchange rules
 POSITION_LIMIT = 100
@@ -98,11 +99,27 @@ class _OrderFeed:
         return out
 
 
+class _OptionDeltaContext:
+    """Public book and event clock for the same valuation used by the strategy."""
+
+    def __init__(self, exchange, now):
+        self.exchange, self.defs, self.now = exchange, exchange.defs, now
+
+    def best(self, instrument, side, exclude_own=False):
+        # The historical book already excludes the account's own resting orders.
+        level = self.exchange.book.best(self.exchange._code[instrument], SIDES[side])
+        return (from_ticks(level[0]), level[1]) if level else None
+
+    def tau(self, instrument):
+        return self.exchange._tau(self.defs[instrument], self.now)
+
+
 class SimExchange:
-    def __init__(self, events, latency_ms=5.0, max_nr_trade_history=100, instrument_defs=None, option_vol=0.3):
+    def __init__(self, events, latency_ms=5.0, max_nr_trade_history=100, instrument_defs=None, option_vol=3.0):
         self.instruments = list(events["instruments"])
         self.defs = instrument_defs or definitions(self.instruments)
-        self.option_vol = option_vol   # only used to give naked option positions a delta (penalty)
+        replay_defs = {name: self.defs[name] for name in self.instruments}
+        self._option_risk = OptionValuation(replay_defs, option_vol, INTEREST_RATE)
         self._tick_mult = [round(self.defs[n].tick_size * 100) for n in self.instruments]  # in 0.01 units
         self._code = {n: i for i, n in enumerate(self.instruments)}
         n_inst = len(self.instruments)
@@ -302,7 +319,7 @@ class SimExchange:
     # =====================================================================================
     # Delta penalty
     # =====================================================================================
-    def _delta_unit(self, i):
+    def _delta_unit(self, i, ts=None):
         """Delta of one lot of instrument i in units of its group's underlying (stock / index)."""
         d = self.defs[self.instruments[i]]
         t = d.instrument_type
@@ -311,36 +328,24 @@ class SimExchange:
         if t == InstrumentType.INDEX_TRACKING_ETF:
             return d.etf_multiplier
         if t in (InstrumentType.STOCK_OPTION, InstrumentType.INDEX_OPTION):
-            s = self._underlying_price(d)
-            tau = self._tau(d)
-            if s is None or tau <= 0:
-                return 0.5 if d.option_kind.name == "CALL" else -0.5
-            v = self.option_vol
-            d1 = (math.log(s / d.strike) + (d.interest_rate + v * v / 2) * tau) / (v * math.sqrt(tau))
-            nd1 = 0.5 * (1 + math.erf(d1 / math.sqrt(2)))
-            return nd1 if d.option_kind.name == "CALL" else nd1 - 1
+            ctx = _OptionDeltaContext(self, self._now if ts is None else ts)
+            delta = self._option_risk.mark(self.instruments[i], ctx)["delta"]
+            if delta is not None:
+                return delta
+            return 0.5 if d.option_kind.name == "CALL" else -0.5
         return 1.0
 
-    def _tau(self, d):
-        return (d.expiry.replace(tzinfo=timezone.utc).timestamp() - self._now / 1e9) / (365 * 86400)
+    def _tau(self, d, ts=None):
+        expiry = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
+        now = self._now if ts is None else ts
+        return (expiry.timestamp() - now / 1e9) / (365 * 86400)
 
-    def _underlying_price(self, d):
-        if d.base_instrument_id in self._code:
-            return self._mid(self._code[d.base_instrument_id])
-        futs = sorted(n for n in self.instruments if self.defs[n].instrument_type == InstrumentType.INDEX_FUTURE)
-        for n in futs:
-            m = self._mid(self._code[n])
-            if m is not None:
-                f = self.defs[n]
-                return m * math.exp(-f.interest_rate * self._tau(f))
-        return None
-
-    def _delta(self, g):
-        return sum(self._pos[i] * self._delta_unit(i) for i in self._group_members[g] if self._pos[i])
+    def _delta(self, g, ts=None):
+        return sum(self._pos[i] * self._delta_unit(i, ts) for i in self._group_members[g] if self._pos[i])
 
     def _check_delta(self, inst, ts):
         g = self._group_of[inst]
-        if abs(self._delta(g)) >= DELTA_LIMIT:
+        if abs(self._delta(g, ts)) >= DELTA_LIMIT:
             if self._breach_since[g] is None:
                 self._breach_since[g] = ts
         else:
@@ -361,13 +366,18 @@ class SimExchange:
     def _delta_penalty(self, g, ts):
         """Force-close 10% of the delta at 2% worse than mid, from the largest same-sign positions
         (stocks, duals, futures, ETF; not options). Quantities are in each instrument's own lots."""
-        delta = self._delta(g)
+        delta = self._delta(g, ts)
+        if abs(delta) < DELTA_LIMIT and any(
+            self._pos[i] and self.instruments[i] in self._option_risk.sources for i in self._group_members[g]
+        ):
+            self._breach_since[g] = None
+            return
         self.violations["delta_penalty"] += 1
         sgn = 1 if delta > 0 else -1
         to_close = abs(delta) * DELTA_CLOSE_FRACTION          # in delta units
         linear = [i for i in self._group_members[g] if self.defs[self.instruments[i]].instrument_type
                   not in (InstrumentType.STOCK_OPTION, InstrumentType.INDEX_OPTION)]
-        units = {i: self._delta_unit(i) for i in linear}
+        units = {i: self._delta_unit(i, ts) for i in linear}
         members = sorted(linear, key=lambda i: -sgn * self._pos[i] * units[i])
         for inst in members:
             if to_close < 1e-9:
@@ -384,7 +394,7 @@ class SimExchange:
                                    "penalty", -1, -1, -1, self._pos[inst]))
             to_close -= q * units[inst]
         # still breached -> the 10s clock restarts now
-        self._breach_since[g] = ts if abs(self._delta(g)) >= DELTA_LIMIT else None
+        self._breach_since[g] = ts if abs(self._delta(g, ts)) >= DELTA_LIMIT else None
 
     # =====================================================================================
     # Order bookkeeping / limits

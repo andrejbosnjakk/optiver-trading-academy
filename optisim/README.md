@@ -28,6 +28,33 @@ Times are UTC. Leave out `--start`/`--end` to run over all ~26h. Leave out `--in
 From Python: `from optisim.backtest import run_backtest; ex, summary = run_backtest(MyStrategy(), "name", start, end, ["ASML", "ASML_DUAL"])`.
 Pass `events=load_events(...)` to reuse loaded data across many runs (parameter sweeps).
 
+### Competition practice profile (opt-in)
+
+The current practice setup can be selected explicitly without changing the ordinary `FVEngine`
+defaults:
+
+```powershell
+python -m optisim.backtest --strategy optisim.strategies.competition_engine:CompetitionEngine `
+    --run-name competition --data-dir comp --start "2026-11-27 10:12" --end "2026-11-27 10:22" `
+    --tick-ms 25 --latency-ms 2 --guard --max-pos 100 --max-actions-per-s 22 --duration-s 590
+```
+
+This composes `dual_arb`, `stock_futures`, the ASML/SAP and ETF makers, stock reversion
+(PLTR/UBER/RDDT), OB5X option taking, and selective ASML and OB5X option quoting. The stock
+strategy uses a reference from before the book update, takes dislocated quotes, and works or
+takes exits against its remaining inventory. Adjust stock instruments, order sizes and price
+thresholds with `--param`, for example
+`--param stock_instruments=PLTR,UBER --param stock_size=1 --param option_min_edge=0.20`.
+The profile defaults option quoting to five lots per side and selects up to three sides across both
+chains. It nets filled option delta by hedge instrument with a 0.5-lot rebalance band. Urgent hedges
+go first. At the action limit, a higher-scoring quote can reserve up to two updates over a lower-scoring
+take. The guard also closes the standalone stocks at shutdown. The example uses all instruments in
+the Nov 27 recording so quotes and their hedge legs are available.
+
+For live use, upload `fv_engine.py`, `competition_engine.py`, `option_valuation.py`,
+`live_runner.py`, and `guard.py` to the same folder (plus the normal exchange client), then run
+`python live_runner.py competition_engine:CompetitionEngine --max-pos 100 --max-actions-per-s 22 --duration-s 180 --log-dir logs_competition`.
+
 Output goes to `runs/<run_name>/`:
 
 | file | contents |
@@ -96,6 +123,12 @@ It caps size using displayed hedge depth and the shared allocator's available ro
 These settings are starting assumptions for replay experiments. For a fixed-spread
 comparison, use `FVEngine(modules={"option_mm": {"dynamic": False}})`.
 
+Set `underlying="ASML"` to quote only ASML options. An optional
+`sweep_window_ms=[start, end]` restricts those quotes to the next contract in the
+same-expiry call/put sequence after a public 40–59-lot IOC. The window uses the
+observed order timestamp. Quote prices, hedges and limits use the existing paths.
+At expiry the module withdraws the quote through the order manager.
+
 Quotes are passive against the visible book when priced. The market can move during
 submission. A missing, one-sided or stale reference (one second by default) triggers
 withdrawal through the shared action budget. Outstanding orders remain exposed until
@@ -115,6 +148,35 @@ makers' group delta so their band hedgers do not undo them.
 Run `python -m unittest -v optisim.tests.test_option_quotes optisim.tests.test_option_valuation`
 for the synthetic all-contract replay and valuation checks.
 
+## OB5X option taking
+
+Add `option_take` to the team's module list to enable this strategy, for example
+`FVEngine(modules="dual_arb,stock_futures,etf_futures,pcp,option_take")`.
+It discovers OB5X options by their instrument metadata and values them from the
+same-expiry future. It proposes up to five lots at the visible opposite price.
+An optional `max_size` allows larger trades at `large_edge` when both displayed books
+can cover the trade and its hedge. `recheck_ms` reprices delayed IOC candidates before sending.
+Set `"cross_strike_size": 15` or `"cross_strike_size": 20` in the `option_take`
+module settings to enable an additional size tier. It requires a fresh same-expiry,
+same-type quote at another strike confirming a vertical bound violation by at least
+one tick. The take also requires sufficient visible option and hedge depth, a future
+spread of at most 2.00 and at least 1.00 of edge per option after hedging and a
+10-volatility-point move against the trade. The other strike supplies a price check.
+The take and its matching-future hedge still use the shared allocator.
+The estimated edge deducts the delta-weighted half-spread of the hedge. The
+allocator applies its inventory adjustment to the base edge floor of 0.25,
+ranks these opportunities alongside the team's other takes and sends IOC orders
+using its existing position, hedge capacity and rate checks.
+
+The option delta tracker nets fills by hedge future and rebalances via the
+shared hedge orders on the next pass. Hedging and taking reuse the valuation
+when they read the same book context in a pass. References older than one second or
+without a usable two-sided book suspend new takes. To use the module in a flat
+deployment, include `option_valuation.py` next to `fv_engine.py`.
+On shutdown the guard includes open option delta in its existing stock and index group hedges.
+
+Run `python -m unittest optisim.tests.test_option_take` for the targeted replay checks.
+
 ## Model (what the sim assumes)
 
 * **Book**: rebuilt from limit-order rows only (IOC rows never rest), prices in 0.01 ticks. It matches 100% of the exchange snapshots (`test_rebuild`).
@@ -128,7 +190,7 @@ for the synthetic all-contract replay and valuation checks.
   * Order actions: at most 25 per rolling second (insert, amend, delete and `delete_orders` each count as one).
 
   The sim reconnects at the next tick. Calls made while disconnected raise the same AssertionError as the real client, and the driver counts them.
-* **Delta penalty**: delta = position(X) + position(X_DUAL). If |delta| ≥ 100 for 10s, 10% of the delta (rounded down) is closed at mid ∓2%. The closing comes from the instrument with the largest same-sign position. It is booked like Optibook's single-sided booking: it changes position and cash, is logged in fills as `penalty`, and is not one of your trades. If |delta| is still ≥ 100, the 10s clock restarts.
+* **Delta penalty**. The sim nets delta by instrument group. Options use spot/index delta from the trading valuation, including a same-index, same-expiry future for index options, metadata volatility where available (150% for the listed OB5X contracts) and a 300% stock-option default. The `option_vol` constructor argument overrides the default when metadata has no volatility. A missing usable valuation falls back to ±0.5. When a fill puts |delta| at 100 or more, the sim starts a 10 s timer. It rechecks groups carrying options before charging and closes 10% of delta when the penalty applies from same-sign linear positions at mid ∓2% and logs a `penalty` booking. If |delta| is still ≥ 100, the timer restarts.
 * **PnL**: cash + position × market mid (from the historical book), and cash + position × last traded price. Our own fills also count as public trade ticks.
 
 Choices where the real exchange's behaviour is unknown (change them in `sim_exchange.py` if you learn otherwise):

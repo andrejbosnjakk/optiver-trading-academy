@@ -166,16 +166,23 @@ def main():
     ap.add_argument("--guard", action="store_true", help="wrap in the live Guard (rate limit, max_pos, kill switch)")
     ap.add_argument("--max-pos", type=int, default=30)
     ap.add_argument("--max-loss", type=float, default=500)
+    ap.add_argument("--max-actions-per-s", type=int, default=20, help="order action limit with --guard")
+    ap.add_argument("--duration-s", type=float, help="start guard shutdown after this many seconds")
     a = ap.parse_args()
     from .live.live_runner import parse_value
     params = {k: parse_value(v) for k, v in (kv.split("=", 1) for kv in a.param)}
-    mod, cls = a.strategy.split(":")
-    if a.guard and "position_limit" in inspect.signature(getattr(importlib.import_module(mod), cls)).parameters:
-        params.setdefault("position_limit", a.max_pos)   # same as live_runner: sizing agrees with the guard
+    if a.guard:
+        mod, cls = a.strategy.split(":")
+        signature = inspect.signature(getattr(importlib.import_module(mod), cls))
+        if "position_limit" in signature.parameters:
+            params.setdefault("position_limit", a.max_pos)
+        if "max_actions_per_s" in signature.parameters:
+            params.setdefault("max_actions_per_s", a.max_actions_per_s)
     strategy = load_strategy(a.strategy, **params)
     if a.guard:
         from .live.guard import Guard
         strategy = Guard(strategy, max_pos=a.max_pos, max_loss=a.max_loss,
+                         max_actions_per_s=a.max_actions_per_s, duration_s=a.duration_s,
                          log_dir=str(RUNS_DIR / a.run_name / "guard"))
     run_backtest(strategy, a.run_name, a.start, a.end,
                  a.instruments.split(",") if a.instruments else None, a.tick_ms, a.latency_ms, a.data_dir,
