@@ -1,0 +1,136 @@
+{
+ "stocks": {
+  "source": "optisim/experiments/stock_iocs.py: floor from comp2, enabled only if it pays on comp2 and comp3",
+  "skip_if_mo2s_90_above": 0.03,
+  "ASML": {
+   "floor": 0.05,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": 125.9,
+    "0.05": 757.0,
+    "0.10": 64.3,
+    "0.15": 53.0
+   },
+   "mo2s_90": 0.0317,
+   "mo2s_20": 0.0055,
+   "enabled_comp3": false
+  },
+  "SAP": {
+   "floor": 0.15,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": -8706.6,
+    "0.05": -2193.7,
+    "0.10": -238.8,
+    "0.15": 167.8
+   },
+   "mo2s_90": 0.1122,
+   "mo2s_20": 0.0043,
+   "enabled_comp3": false
+  },
+  "AAPL": {
+   "floor": 0.05,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": 98.4,
+    "0.05": 379.5,
+    "0.10": 361.5,
+    "0.15": 100.6
+   },
+   "mo2s_90": 0.0552,
+   "mo2s_20": 0.002,
+   "enabled_comp3": false
+  },
+  "NVDA": {
+   "floor": 0.15,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": -7300.4,
+    "0.05": -759.6,
+    "0.10": 14.2,
+    "0.15": 77.4
+   },
+   "mo2s_90": 0.0771,
+   "mo2s_20": 0.0026,
+   "enabled_comp3": false
+  },
+  "TSLA": {
+   "floor": 0.02,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": 121.4,
+    "0.05": 112.9,
+    "0.10": -258.0,
+    "0.15": -66.5
+   },
+   "mo2s_90": 0.0224,
+   "mo2s_20": 0.001,
+   "enabled_comp3": false
+  },
+  "MU": {
+   "floor": 0.15,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": -10906.2,
+    "0.05": -2955.7,
+    "0.10": -1193.5,
+    "0.15": -391.9
+   },
+   "mo2s_90": 0.063,
+   "mo2s_20": 0.0033,
+   "enabled_comp3": false
+  },
+  "PLTR": {
+   "floor": 0.15,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": -11525.4,
+    "0.05": -2329.1,
+    "0.10": -526.7,
+    "0.15": -82.1
+   },
+   "mo2s_90": 0.0663,
+   "mo2s_20": 0.0031,
+   "enabled_comp3": false
+  },
+  "RDDT": {
+   "floor": 0.15,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": -9734.0,
+    "0.05": -2096.6,
+    "0.10": -627.2,
+    "0.15": -130.9
+   },
+   "mo2s_90": 0.0693,
+   "mo2s_20": 0.0044,
+   "enabled_comp3": false
+  },
+  "SNDK": {
+   "floor": 0.15,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": -9383.2,
+    "0.05": -2115.7,
+    "0.10": -744.6,
+    "0.15": -194.5
+   },
+   "mo2s_90": 0.0627,
+   "mo2s_20": 0.0051,
+   "enabled_comp3": false
+  },
+  "UBER": {
+   "floor": 0.15,
+   "enabled": false,
+   "value_per_h": {
+    "0.02": -7677.9,
+    "0.05": -1662.8,
+    "0.10": -496.1,
+    "0.15": -158.6
+   },
+   "mo2s_90": 0.051,
+   "mo2s_20": 0.0035,
+   "enabled_comp3": false
+  }
+ }
+}
