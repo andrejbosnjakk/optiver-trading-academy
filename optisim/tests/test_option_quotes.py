@@ -26,6 +26,16 @@ class OptionQuoteTests(unittest.TestCase):
         self.ex._advance_to(self.ex._now)
         self.engine.on_tick(self.ex)
 
+    def test_asml_quote_requires_room_under_the_hedged_exposure_cap(self):
+        contract = "ASML_202703_075C"
+        self.engine = FVEngine(modules={"option_mm": {"underlying": "ASML"}}, position_limit=95)
+        self.ex._pos[self.ex._code["ASML"]] = 90
+        self.advance(0)
+
+        self.assertEqual(self.engine._capacity("ASML", "bid"), 5)
+        self.assertEqual(self.engine._option_hedge_room("ASML", "bid"), 0)
+        self.assertEqual({o.side for o in self.ex.get_outstanding_orders(contract).values()}, {"bid"})
+
     def test_all_options_budget_retention_and_stale_withdrawal(self):
         self.advance(0)
         self.assertEqual(len(self.ex.actions_log), 20)

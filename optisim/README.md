@@ -174,6 +174,9 @@ when they read the same book context in a pass. References older than one second
 without a usable two-sided book suspend new takes. To use the module in a flat
 deployment, include `option_valuation.py` next to `fv_engine.py`.
 On shutdown the guard includes open option delta in its existing stock and index group hedges.
+During a strategy pass, successful IOC fills update hedge debt before the next order is sized.
+The engine nets option fills from the pass before sending their hedge. Option entries also account
+for working option quotes and the exposure cap that applies to their hedge instrument.
 
 Run `python -m unittest optisim.tests.test_option_take` for the targeted replay checks.
 

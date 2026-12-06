@@ -2218,6 +2218,27 @@ class FVEngine:
         lim = self._limit(inst)
         return lim - pos - open_vol if side == "bid" else lim + pos - open_vol
 
+    def _option_hedge_room(self, inst, side):
+        """Hedge room an option order may reserve after working orders and hedge debt."""
+        room = self._capacity(inst, side)
+        if inst == "OB5X_ETF" or _type(self.defs[inst]) == "STOCK":
+            sign = 1 if side == "bid" else -1
+            owed = max(0, sign * self.owed.get(inst, 0.0))
+            room = min(room, self._exposure().room(inst, side, 2 * self.max_pos) - owed)
+        return max(0, room)
+
+    def _option_quote_hedges(self):
+        """Hedge lots reserved by working option quotes, including pending book acknowledgments."""
+        for key, oid in self._quotes.items():
+            module, plans, _ = self._take_plans[oid]
+            if module != "option_mm" or not plans:
+                continue
+            order = self._ex.get_outstanding_orders(key[0]).get(oid)
+            volume = order.volume if order is not None else self._quote_left.get(oid, 0)
+            hedge, ratio = plans[0][0]
+            side = "ask" if (ratio > 0) == (key[1] == "bid") else "bid"
+            yield key, hedge, side, volume * abs(ratio)
+
     def _hedge_price(self, ctx, inst, side):
         q = ctx.best(inst, "ask" if side == "bid" else "bid")
         if not q:
@@ -2611,6 +2632,7 @@ class FVEngine:
             cb = getattr(mods[o.module], "on_skip", None)
             if cb is not None:
                 cb(o, why, now_ns(exchange))
+        option_filled = False
         for k, (o, exit_cap) in enumerate(ranked):
             now = now_ns(exchange)
             module = mods[o.module]
@@ -2668,11 +2690,17 @@ class FVEngine:
                 size = min(size, int(room + 1e-9))
                 plan_ok = o.plans[0] if size >= 1 else None
             else:
+                reserved = defaultdict(float)
+                if isinstance(module, OptionTake):
+                    for _, hedge, side, lots in self._option_quote_hedges():
+                        reserved[hedge, side] += lots
                 for plan in o.plans or [[]]:
                     s = size
                     for h, r in plan:
                         hedge_side = "ask" if (r > 0) == (o.side == "bid") else "bid"
-                        s = min(s, int(self._capacity(h, hedge_side) / abs(r)))
+                        room = (self._option_hedge_room(h, hedge_side) - reserved[h, hedge_side]
+                                if isinstance(module, OptionTake) else self._capacity(h, hedge_side))
+                        s = min(s, int(room / abs(r)))
                     if s >= 1:
                         plan_ok, size = plan, s
                         break
@@ -2701,16 +2729,24 @@ class FVEngine:
                 cb = getattr(mods[o.module], "on_sent", None)
                 if cb is not None:
                     cb(r.order_id, o, size, now)
+                previous_fills = self.stats[o.module]["fills"]
+                self._process_fills(exchange, [o.instrument])
+                if isinstance(module, OptionTake):
+                    if self.stats[o.module]["fills"] > previous_fills:
+                        # Account for the new hedge debt before sizing the next take. Net the
+                        # option fills in this pass before spending a shared update on the hedge.
+                        self._update_option_hedges(ctx)
+                        option_filled = True
+                elif not isinstance(module, StockReversion) or any(self.owed.values()):
+                    now = now_ns(exchange)
+                    self._send_hedges(exchange, Ctx(exchange, self.defs, self.names, now), now)
             else:
                 skip(o, f"refused: {getattr(r, 'error_reason', '')}"[:80])
-                self._process_fills(exchange, [o.instrument])
-                if (not isinstance(module, (OptionTake, StockReversion)) or any(self.owed.values())
-                        or self.prioritize_actions and isinstance(module, OptionTake)):
-                    now = now_ns(exchange)
-                    fresh = Ctx(exchange, self.defs, self.names, now)
-                    if self.prioritize_actions and isinstance(module, OptionTake):
-                        self._update_option_hedges(fresh)
-                    self._send_hedges(exchange, fresh, now)
+        if option_filled and any(self.owed.values()):
+            now = now_ns(exchange)
+            fresh = Ctx(exchange, self.defs, self.names, now)
+            self._update_option_hedges(fresh)
+            self._send_hedges(exchange, fresh, now)
 
     def _observe_quote_flow(self, exchange, quotes, now):
         poll = getattr(exchange, "poll_new_trade_ticks", None)
@@ -2742,7 +2778,9 @@ class FVEngine:
             size = min(size, int(self._band_room(inst, side, ctx.now)))
         for hedge, ratio in (o.plans[0] if o.plans else []):
             hedge_side = "ask" if (ratio > 0) == (side == "bid") else "bid"
-            size = min(size, int(self._capacity(hedge, hedge_side) / abs(ratio)))
+            room = (self._option_hedge_room(hedge, hedge_side) if o.module == "option_mm"
+                    else self._capacity(hedge, hedge_side))
+            size = min(size, int(room / abs(ratio)))
         if size < 1 or (for_update and same_price and size >= cur.volume >= max(1, size // 2)):
             return 0.0
         book = ctx.books.get(inst)
@@ -2834,17 +2872,14 @@ class FVEngine:
         previous = {}
         option_working = set()
         if self.option_mm:
+            for key, hedge, direction, lots in self._option_quote_hedges():
+                reserved[hedge, direction] += lots
+                previous[key, hedge, direction] = lots
             for key, oid in self._quotes.items():
-                module, plans, _ = self._take_plans[oid]
+                module, _, _ = self._take_plans[oid]
                 order = ctx.orders.get(key[0], {}).get(oid)
                 if module == "option_mm" and order:
                     option_working.add(key)
-                if module == "option_mm" and plans and order:
-                    h, ratio = plans[0][0]
-                    direction = "ask" if (ratio > 0) == (order.side == "bid") else "bid"
-                    lots = order.volume * abs(ratio)
-                    reserved[h, direction] += lots
-                    previous[key, h, direction] = lots
         # the budget goes first to removing quotes, then by fills per action (live 4 Dec):
         # ETF > futures on a stock > X_DUAL with futures (ASML_DUAL) > other X_DUAL > index futures
         order = sorted(want.items(), key=lambda kv: (
@@ -2873,10 +2908,11 @@ class FVEngine:
                     size = min(size, int(self._band_room(inst, side, now)))
                 for h, r in (o.plans[0] if o.plans else []):
                     hedge_side = "ask" if (r > 0) == (side == "bid") else "bid"
-                    room = self._capacity(h, hedge_side)
                     if o.module == "option_mm":
                         old = previous.get(((inst, side), h, hedge_side), 0)
-                        room -= reserved[h, hedge_side] - old
+                        room = self._option_hedge_room(h, hedge_side) - reserved[h, hedge_side] + old
+                    else:
+                        room = self._capacity(h, hedge_side)
                     size = min(size, int(room / abs(r)))
                     if o.module == "option_mm":
                         reserved[h, hedge_side] += max(0, size * abs(r) - old)

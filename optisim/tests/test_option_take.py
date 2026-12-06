@@ -70,6 +70,9 @@ class OptionTakeTests(unittest.TestCase):
         engine = FVEngine(modules="option_take", max_actions_per_s=3)
         exchange = self.exchange()
         self.advance(engine, exchange, 0)
+        # Both fills and the net hedge must be processed before the next strategy tick.
+        self.assertEqual(engine.stats["option_take"]["fills"], 2)
+        self.assertEqual(exchange.get_positions()[FUTURE], -5)
         self.advance(engine, exchange, 100)
         positions = exchange.get_positions()
         self.assertEqual(set(engine.option_valuation.rows), {CALL, PUT})
@@ -129,7 +132,8 @@ class OptionTakeTests(unittest.TestCase):
         engine = FVEngine([OptionTake(recheck_ms=3)])
         with patch.object(ex, "insert_order", side_effect=remove_other_option_after_first_order):
             self.advance(engine, ex, 0)
-        self.assertEqual(len(ex.actions_log), 1)
+        self.assertEqual(sum(action[3] in (CALL, PUT) for action in ex.actions_log), 1)
+        self.assertTrue(any(action[3] == FUTURE and action[9] for action in ex.actions_log))
         self.assertEqual(engine.stats["option_take"]["stale_takes_skipped"], 1)
 
     def test_cross_strike_clip_requires_live_confirmation_and_depth(self):
