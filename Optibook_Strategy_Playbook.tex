@@ -1,0 +1,992 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,fit,backgrounds,decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[most]{tcolorbox}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+
+\definecolor{ink}{HTML}{1F2937}
+\definecolor{bidc}{HTML}{2563EB}
+\definecolor{askc}{HTML}{DC2626}
+\definecolor{acc}{HTML}{0F766E}
+\definecolor{soft}{HTML}{F1F5F9}
+\definecolor{warn}{HTML}{B45309}
+\definecolor{grey}{HTML}{6B7280}
+
+\titleformat{\section}{\Large\bfseries\color{acc}}{Part \thesection}{0.8em}{}
+\titleformat{\subsection}{\large\bfseries\color{ink}}{\thesubsection}{0.6em}{}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\setlist{itemsep=0.25em,topsep=0.3em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\color{grey}Optibook Strategy Playbook}
+\rhead{\small\color{grey}Hedge Hogs}
+\cfoot{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+\newcommand{\inst}[1]{\texttt{#1}}
+\newtcolorbox{keyidea}[1][Key idea]{colback=acc!6,colframe=acc,fonttitle=\bfseries,title={#1},boxrule=0.6pt,arc=2pt,left=6pt,right=6pt}
+\newtcolorbox{warnbox}[1][Watch out]{colback=warn!6,colframe=warn,fonttitle=\bfseries,title={#1},boxrule=0.6pt,arc=2pt,left=6pt,right=6pt}
+\newtcolorbox{selfcheck}{colback=soft,colframe=grey!60,fonttitle=\bfseries,title=Check yourself,boxrule=0.4pt,arc=2pt,left=6pt,right=6pt}
+\newtcolorbox{numbers}[1][From our data]{colback=bidc!5,colframe=bidc!70,fonttitle=\bfseries,title={#1},boxrule=0.5pt,arc=2pt,left=6pt,right=6pt}
+
+\begin{document}
+
+\begin{titlepage}
+\vspace*{3cm}
+{\color{acc}\rule{\linewidth}{1.2pt}}\\[0.6cm]
+{\Huge\bfseries Optibook Strategy Playbook}\\[0.4cm]
+{\Large How our trading engine works, and why}\\[0.3cm]
+{\color{acc}\rule{\linewidth}{1.2pt}}\\[1.2cm]
+{\large Team Hedge Hogs \textperiodcentered{} Optiver $\times$ TU Delft Trading Academy 2026}\\[0.3cm]
+{\color{grey} Version of 3 December 2026}
+
+\vfill
+\begin{keyidea}[{The whole approach in one sentence}]
+Know the true price better than anyone else, sell liquidity to traders who don't know it,
+and carry the resulting risk more cheaply than our competitors.
+\end{keyidea}
+\vspace{1cm}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section*{How to read this}
+\addcontentsline{toc}{section}{How to read this}
+
+This playbook explains our strategies from the ground up. Parts 1 and 2 cover how an exchange works and how the
+Optibook instruments relate to each other. Part 3 is about the bots, because nearly all of our profit comes from
+understanding them. Parts 4 to 8 are the tools and strategies, each with why it works, what it earns and where it
+breaks. Parts 9 and 10 cover speed and competition, Part 11 covers options, and Part 12 collects key numbers, a
+glossary and the lessons worth telling in an interview.
+
+All numbers come from our own data: the practice exchange (25--27 Nov), the competition exchange (27 Nov and 3 Dec,
+after its restart on 1 Dec) and our live runs. Simulator results are labelled as such; Part~4 explains why they are
+optimistic.
+
+A reading tip: every rule in here exists because the version without it lost money, in the simulator or live.
+When you meet a rule, ask what would go wrong without it. Each part ends with a few questions to test yourself.
+
+%=====================================================================
+\section{How an exchange works}
+
+An exchange is a list of people who want to buy and sell, matched by strict rules. Those rules decide who trades,
+at what price, and in which order, so understanding them is half of trading.
+
+\subsection{The order book}
+
+For every instrument, the exchange keeps an \textbf{order book}: all open offers to buy (\textbf{bids}) and to sell
+(\textbf{asks}), each with a price and a volume. Figure~\ref{fig:book} shows a real snapshot of ASML on the practice
+exchange.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[x=1cm,y=0.75cm,font=\small]
+  \node[font=\bfseries\small,bidc] at (-2.3,6) {Bids (buyers)};
+  \node[font=\bfseries\small] at (0,6) {Price};
+  \node[font=\bfseries\small,askc] at (2.3,6) {Asks (sellers)};
+  \foreach \p/\y in {68.47/5,68.32/4,68.24/2,68.12/1}{\node at (0,\y) {\p};}
+  \fill[askc!70] (0.8,4.75) rectangle (3.3,5.25); \node[right] at (3.35,5) {500};
+  \fill[askc!70] (0.8,3.75) rectangle (1.8,4.25); \node[right] at (1.85,4) {200};
+  \fill[bidc!70] (-0.8,1.75) rectangle (-1.8,2.25); \node[left] at (-1.85,2) {200};
+  \fill[bidc!70] (-0.8,0.75) rectangle (-3.3,1.25); \node[left] at (-3.35,1) {500};
+  \draw[grey!60,dashed] (-3.5,3) -- (3.5,3);
+  \draw[decorate,decoration={brace,amplitude=4pt},thick] (5.0,4) -- (5.0,2) node[midway,right=6pt,align=left,font=\footnotesize] {spread $=0.08$\\mid $=68.28$};
+  \draw[-{Stealth},grey] (4.3,4) -- (2.6,4); \node[right,font=\footnotesize] at (4.3,4.35) {best ask};
+  \draw[-{Stealth},grey] (4.3,2) -- (0.6,2); \node[right,font=\footnotesize] at (4.3,1.65) {best bid};
+\end{tikzpicture}
+\caption{The ASML order book. Bids on the left, asks on the right, sorted by price.}
+\label{fig:book}
+\end{figure}
+
+The highest bid (68.24) is the \textbf{best bid}, the lowest ask (68.32) the \textbf{best ask}. The gap between
+them is the \textbf{spread}, and the average of the two is the \textbf{mid}. Prices can only move in steps of one
+\textbf{tick}: 0.01 for stocks, 0.1 for futures, the ETF and options.
+
+\subsection{Two kinds of orders}
+
+\begin{itemize}
+  \item A \textbf{limit order} says: buy (or sell) up to this volume, at this price or better. If nobody matches
+  it immediately, it \textbf{rests} in the book and waits. Resting orders \emph{provide} liquidity.
+  \item An \textbf{IOC order} (immediate or cancel) trades whatever it can right now and the rest is cancelled.
+  It never rests. IOCs \emph{take} liquidity.
+\end{itemize}
+
+A trader who rests orders is a \textbf{maker}; one who hits resting orders is a \textbf{taker}. A maker sells at
+the ask and buys at the bid, so if both sides fill, the maker earns the spread. The taker pays the spread, in
+exchange for trading immediately. Market making is the business of being paid for patience.
+
+\subsection{Price-time priority: who gets filled}
+
+When a taker arrives, it trades with the \textbf{best price first}, and among orders at the same price with the
+\textbf{earliest first}. Your place in the line at a price is your \textbf{queue position}.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\small,box/.style={draw,rounded corners=2pt,minimum height=0.8cm,align=center}]
+  \node[box,fill=askc!15,minimum width=2.4cm] (a) at (0,0) {Order A\\150 lots, 10:00:01};
+  \node[box,fill=askc!15,minimum width=2.4cm,right=0.2cm of a] (b) {Order B\\50 lots, 10:00:03};
+  \node[box,fill=acc!20,draw=acc,very thick,minimum width=2.4cm,right=0.2cm of b] (u) {Our order\\50 lots, 10:00:04};
+  \node[box,fill=askc!15,minimum width=2.4cm,right=0.2cm of u] (c) {Order C\\100 lots, 10:00:09};
+  \node[above=0.15cm of b.north east,font=\footnotesize\bfseries] {All asks at 68.32, in time order};
+  \node[box,fill=bidc!15,left=1.2cm of a] (t) {Taker buys\\250 lots};
+  \draw[-{Stealth},thick] (t) -- (a);
+  \draw[decorate,decoration={brace,mirror,amplitude=5pt}] ($(a.south west)+(0,-0.1)$) -- ($(u.south east)+(0,-0.1)$) node[midway,below=6pt,font=\footnotesize] {filled: 150 + 50 + our 50 = 250};
+\end{tikzpicture}
+\caption{Price-time priority. A 250-lot buyer fills A, then B, then us. C, which came later, gets nothing.}
+\label{fig:queue}
+\end{figure}
+
+Two consequences shape everything we do: to get filled you must be at the \textbf{best price}, and at the same price
+you must have been there \textbf{first}. A better price always jumps the queue, which is why market makers
+\textbf{penny} each other: they improve the best price by one tick to get to the front.
+
+\subsection{Fair value and edge}
+
+\textbf{Fair value} is your best estimate of what an instrument is worth right now. \textbf{Edge} is the distance
+of a trade from fair value, in your favour:
+\[
+\text{edge per lot} =
+\begin{cases}
+\text{fair} - \text{price} & \text{when buying,}\\
+\text{price} - \text{fair} & \text{when selling.}
+\end{cases}
+\]
+Buying at 68.10 when fair is 68.28 earns 0.18 of edge per lot. A strategy only makes money on average if its trades
+have positive edge, and edge only exists if your fair value is \emph{better} than the price you trade at. That is
+why so much of this project is about estimating fair value precisely.
+
+\subsection{PnL and risk}
+
+\textbf{PnL} (profit and loss) is cash plus the value of your open positions. Optibook values positions at market
+prices, so a position moves your PnL as prices move, before you ever close it. An open position therefore carries
+\textbf{price risk}: it loses money when the price moves against it. A market maker wants the spread, not the risk,
+and removes the risk by taking an offsetting position elsewhere. That is \textbf{hedging} (Part~\ref{sec:hedge}).
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item A taker sells 100 lots into the book in Figure~\ref{fig:book}. At which prices does it trade?
+  \item Why does a better price jump the queue, but a bigger order doesn't?
+  \item You bought 10 lots at 68.20 and fair is 68.28. What is your edge, and what can still go wrong?
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{The Optibook world}
+
+Optibook lists instruments whose prices are tied together by exact formulas. These formulas are our first source of
+fair value: once one price is known, the others follow.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\small,
+  n/.style={draw,rounded corners=3pt,align=center,minimum height=0.9cm,inner sep=4pt},
+  base/.style={n,fill=acc!15,draw=acc,thick},
+  der/.style={n,fill=white},
+  lab/.style={font=\footnotesize,fill=white,inner sep=1pt},
+  ar/.style={-{Stealth},thick,grey}]
+  \node[base] (asml) at (0,0) {ASML};
+  \node[der] (dual) at (-4.2,1.6) {\inst{ASML\_DUAL}};
+  \node[der] (fut) at (-4.2,0) {3 ASML futures};
+  \node[der] (opt) at (-4.2,-1.6) {6 ASML options};
+  \draw[ar] (asml) -- node[lab,above] {$=S$} (dual);
+  \draw[ar] (asml) -- node[lab,above] {$S e^{r\tau}$} (fut);
+  \draw[ar] (asml) -- node[lab,below] {Black-Scholes} (opt);
+
+  \node[base] (sap) at (0,-3.2) {SAP};
+  \node[der] (sdual) at (-4.2,-3.2) {\inst{SAP\_DUAL}};
+  \draw[ar] (sap) -- node[lab,above] {$=S$} (sdual);
+
+  \node[base,minimum width=2.8cm] (oth) at (0,2.4) {AAPL, NVDA, TSLA};
+  \node[n,fill=acc!25,draw=acc,very thick] (idx) at (4,0) {OB5X index $X$\\$\sum w_i S_i/1000$};
+  \draw[ar] (asml) -- (idx); \draw[ar] (sap) -- (idx); \draw[ar] (oth) -- (idx);
+  \node[der] (etf) at (8.2,1.6) {\inst{OB5X\_ETF}};
+  \node[der] (ifut) at (8.2,0) {3 index futures};
+  \node[der] (iopt) at (8.2,-1.6) {6 index options};
+  \draw[ar] (idx) -- node[lab,above] {$2.5+0.25X$} (etf);
+  \draw[ar] (idx) -- node[lab,above] {$X e^{r\tau}$} (ifut);
+  \draw[ar] (idx) -- node[lab,below] {Black-Scholes} (iopt);
+
+  \node[n,fill=soft,align=center] (solo) at (4,-3.2) {MU, PLTR, RDDT, SNDK, UBER\\\footnotesize standalone, no derivatives};
+\end{tikzpicture}
+\caption{How Optibook's instruments are priced from each other. Green boxes are the underlying prices; everything
+else follows from them by formula.}
+\label{fig:instruments}
+\end{figure}
+
+\subsection{The formulas}
+
+The index is a weighted sum of five stocks:
+\[
+X = \frac{908.059\,S_{\text{ASML}} + 129.2445\,S_{\text{AAPL}} + 124.7772\,S_{\text{SAP}} + 2245.3889\,S_{\text{TSLA}} + 953.2062\,S_{\text{NVDA}}}{1000}.
+\]
+TSLA carries by far the largest weight, which caused a problem we'll meet in Part~\ref{sec:hedge}.
+All expiries are at 12:00 UTC on 19 Mar, 18 Jun and 17 Sep 2027, and the interest rate is $r=3\%$ everywhere.
+
+\subsection{Why a future costs more than the stock}
+
+A \textbf{future} is an agreement to buy the stock on the expiry date at a price fixed today. Compare two ways of
+owning ASML in March:
+\begin{enumerate}
+  \item Buy the stock now. Your cash is tied up until March.
+  \item Buy the March future. You keep your cash, earn 3\% interest on it, and pay the agreed price in March.
+\end{enumerate}
+Both end with one ASML share in March, so they must cost the same. The future is therefore worth the stock plus
+the interest you'd earn in between:
+\[
+F = S\,e^{r\tau}, \qquad \tau = \text{time to expiry in years.}
+\]
+\textbf{Worked example.} ASML at 52.93, 111.6 days to March: $\tau = 0.306$, so
+$F = 52.93 \times e^{0.03\times 0.306} = 53.42$. The difference $F-S$ is the \textbf{basis}; it grows with $\tau$,
+which is why June (53.82) and September (54.22) are higher. Because $F$ moves $e^{r\tau}\approx 1.01$ times as much
+as $S$, hedging one future takes about 1.01 shares: the \textbf{hedge ratio}.
+
+\subsection{Why the ETF equals the index}
+
+One ETF share holds $0.25$ index units plus $2.5$ in cash. Anyone could build the same basket from the five
+stocks, so if the ETF drifted away from $2.5 + 0.25X$, someone would buy the cheap side and sell the expensive
+side until the gap closed. That mechanism is \textbf{arbitrage}, and it is what pins related prices together. An
+index future relates to $X$ exactly as a stock future relates to its stock, so one index future is worth about four
+ETF shares. This makes index futures the natural hedge for the ETF.
+
+\subsection{The rules that constrain us}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Rule} & \textbf{What it means for us}\\
+\midrule
+Position limit $\pm100$ & Per instrument, checked against the \emph{worst case}: position plus all open orders on
+that side. Breaking it rejects the order \emph{and disconnects you}, deleting all your orders.\\
+Open orders $\le 200$ lots & Per instrument.\\
+25 actions per second & Inserts, amends and deletes, across \emph{all} instruments. Breaking it disconnects you.\\
+Delta penalty & $|\text{delta}|\ge 100$ in a group for more than 10\,s: 10\% of it is force-closed at 2\% worse
+than mid.\\
+Price change limit & Orders more than 5.0 (or 10\%) from the reference price are refused.\\
+One login & A second connection with the team account is refused, so everything runs in one program.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{keyidea}[{Two scarce resources}]
+The position limit makes \textbf{capacity} scarce: you can hold at most 100 lots of anything. The rate limit makes
+\textbf{actions} scarce: 25 per second for everything together. Much of our design is about spending these two
+resources on the best opportunities.
+\end{keyidea}
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item With ASML at 70 and 200 days to June, what is the fair price of the June future?
+  \item Why does the worst-case position limit count your open orders, not just your position?
+  \item Which single stock moves the OB5X index the most per unit of price change, and why does that matter for hedging?
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{The bots}
+\label{sec:bots}
+
+Most of Optibook's trading is done by bots run by the exchange. The organisers said they are ``intentionally
+quite stupid''. Our data confirms it, and shows exactly how they behave. Two types matter.
+
+\subsection{Maker bots publish the fair price}
+
+Maker bots rest symmetric pairs of orders, a bid and an ask of the same size, and replace them on a fixed rhythm.
+On ASML there are three:
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Bot (order size) & Typical quote & Width & Requotes every\\
+\midrule
+500 lots & 68.12 / 68.47 & 0.35 & 0.6 s\\
+625 lots & 68.25 / 68.32 & 0.08 & 1.3 s\\
+200 lots & 68.24 / 68.32 & 0.08 & 1.2 s\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The midpoints of all three pairs agree to within a few cents, and they move together. They are centred on the
+simulator's hidden ``true'' price. So \textbf{the median of the three pair-mids is our fair value for ASML}. It
+predicts the price five seconds ahead better than the plain mid of the book (average error 0.061 vs 0.071), because
+the plain mid gets pushed around by other teams' quotes while the bots' pairs don't. Futures, the ETF and the duals
+have their own maker bots (100/150 lots for futures, 500/750 for the ETF).
+
+\subsection{Taker bots are uninformed and price-insensitive}
+
+The second type sends IOC orders of a fixed size at a constant rate. The 50-lot futures taker fires exactly
+3,420--3,422 times per hour, every hour, including overnight when no students trade. That's a clock, not a person.
+
+\begin{center}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Taker bot & IOC size & Rate & Taker volume\\
+\midrule
+Each ASML future & 50 lots & $\sim$54 / min & $\sim$66k lots / h\\
+\inst{ASML\_DUAL} & 50 lots & $\sim$60 / min & $\sim$80k lots / h\\
+\inst{SAP\_DUAL} & 50 lots & $\sim$63 / min & $\sim$70k lots / h\\
+\inst{OB5X\_ETF} & 500 lots & $\sim$57 / min & $\sim$608k lots / h\\
+Each index future & 50 lots & $\sim$52 / min & $\sim$13k lots / h\\
+Standalone stocks & 20--188 lots & 5--15 / min & small\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two properties make these bots valuable. First, they are \textbf{uninformed}: after their trades, the fair price moves
+on average 0.0000--0.0002 in their direction over the next 1--30 seconds. Trading with them carries no
+\textbf{adverse selection} (the risk that whoever trades with you knows something you don't). Second, their limit
+prices are scattered far around fair, so many of them are willing to trade at bad prices. Figure~\ref{fig:will}
+shows how far.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.82\linewidth,height=6.2cm,xlabel={Our quote's distance from fair value},ylabel={Share of taker IOCs that would trade},
+  xmin=0,xmax=1.05,ymin=0,ymax=0.5,yticklabel={\pgfmathparse{\tick*100}\pgfmathprintnumber{\pgfmathresult}\%},
+  grid=major,grid style={grey!20},legend pos=north east,legend style={font=\footnotesize,draw=none,fill=white,fill opacity=0.85},
+  every axis plot/.append style={thick,mark size=2pt}]
+\addplot[color=acc,mark=*] coordinates {(0.05,0.42) (0.1,0.41) (0.2,0.38) (0.3,0.36) (0.5,0.32) (1.0,0.23)};
+\addlegendentry{ASML futures taker (50 lots)}
+\addplot[color=bidc,mark=square*] coordinates {(0.05,0.36) (0.1,0.31) (0.2,0.24) (0.3,0.17) (0.5,0.08)};
+\addlegendentry{ETF taker (500 lots)}
+\addplot[color=askc,mark=triangle*] coordinates {(0.05,0.35) (0.1,0.24) (0.2,0.10) (0.3,0.02) (0.5,0.0)};
+\addlegendentry{PLTR taker (20 lots)}
+\end{axis}
+\end{tikzpicture}
+\caption{How price-insensitive the taker bots are. The futures taker barely cares whether our quote is 0.1 or 0.5
+from fair; the stock takers are much more sensible.}
+\label{fig:will}
+\end{figure}
+
+\begin{keyidea}[{Why the flat curve is the most important chart in this document}]
+The futures taker trades with 41\% of quotes at 0.1 from fair and still 32\% at 0.5. It doesn't care about price, so
+it simply hits \emph{whoever is the best price}. The money therefore goes to the trader at the top of the book. That
+turns the game into a competition for the best price between teams, which is what Parts 6, 9 and 10 are about.
+\end{keyidea}
+
+\subsection{Maker bots manage their own inventory}
+
+The index-futures makers shift all three expiries together based on their total inventory: about $-0.07$ per 100
+lots on the expiry that was traded and $-0.045$ on the other two, reacting within 0--5 seconds. When they're long,
+they quote lower to sell it off. This explains a puzzle: the index-futures makers sat 0.35--0.50 away from the
+stock-based fair for hours, then dropped by $\sim$0.45 around 12:00 UTC. Their accumulated inventory explains about
+half of that move (correlation of the offset level with inventory: $-0.80$ to $-0.89$). The ASML futures makers
+show no such skew.
+
+\begin{warnbox}[{A lesson in proportion}]
+This was a clean finding, but it improved PnL by only about 3\% in the simulator. Interesting is not the same as
+valuable. Part~\ref{sec:quote} shows where the large pools actually are.
+\end{warnbox}
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item Why is the median of three bot pair-mids a better fair value than the book's mid?
+  \item What would a negative markout after a taker's trades tell you about that taker?
+  \item If the futures taker hits whoever is best, what decides how much of its flow you get?
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{Our tools: the simulator}
+
+Strategies are tested on a simulator (\inst{optisim}) that replays the exchange's history order by order, with our
+own orders inserted.
+
+\subsection{Rebuilding the book exactly}
+
+The exchange publishes every order event: new, partly filled, filled, cancelled, amended, each with the order's
+\emph{remaining} volume. Replaying those events rebuilds the full book. We checked it against the exchange's own
+snapshots: \textbf{18,927 out of 18,927 match}. Because we know every individual order, we know who is ahead of us
+in the queue at every moment.
+
+\subsection{How our orders get filled}
+
+When our order joins a price level, we record the orders already resting there: they are ahead of us. A historical
+taker that crosses our price fills us with
+\[
+\text{our fill} = \min\Bigl(\text{our size},\ \max\bigl(0,\ V_{\text{taker}} - V_{\text{better prices}} - V_{\text{ahead of us}}\bigr)\Bigr).
+\]
+Our own takes consume historical orders, with a counter so the same liquidity can't be taken twice. Every order
+action reaches the exchange \texttt{latency\_ms} after we send it; events in between still happen first.
+
+\subsection{What the simulator cannot tell us}
+
+\begin{itemize}
+  \item \textbf{History doesn't react to us.} In reality, other teams would undercut our quotes, chase the same
+  crossings, and pick off our stale orders. Passive fills in the sim are therefore optimistic.
+  \item \textbf{Our reaction time is assumed, not measured.} The sim's latency is a parameter. Real reaction time
+  only comes from live logs.
+  \item \textbf{Old data, new market.} Competition intensity changes every day. We tune on one window and test on
+  a later one, without retuning, to catch parameters that only fit one period.
+\end{itemize}
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item Why is order-by-order data so much more useful than book snapshots for testing a market maker?
+  \item Name one way the simulator could make a passive strategy look better than it really is.
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{Taking strategies}
+
+A taking strategy watches for prices beyond fair value and trades against them immediately with IOC orders,
+hedging at once. It is simple and risk-free in theory; in practice it is a race.
+
+\subsection{Dual-listing arbitrage}
+
+\inst{ASML\_DUAL} is the same company as ASML, so its fair value \emph{is} ASML's price. The dual's own bots, however,
+quote around a drifting value of their own. Whenever the dual's best bid rises above ASML's best ask (or the
+reverse), we buy the cheap one and sell the expensive one, locking in the difference.
+
+When the two prices drift apart, it's almost always the dual that moves back: over 1--30 seconds the original moves
+only 0.01--0.02 of the gap. So ASML is the anchor, and a dual deviation tells you nothing about ASML's future.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[ybar,width=0.8\linewidth,height=5.6cm,bar width=22pt,ymode=log,log origin=infty,
+  symbolic x coords={quiet hours,15:00,16:00,17:00,18:00},xtick=data,
+  ylabel={Median crossing duration (ms)},xlabel={UTC hour on 26 Nov (activity rising)},
+  nodes near coords,nodes near coords style={font=\footnotesize},ymin=5,ymax=3000,
+  grid=major,grid style={grey!20},enlarge x limits=0.15]
+\addplot[fill=acc!60,draw=acc] coordinates {(quiet hours,1300) (15:00,141) (16:00,29) (17:00,19) (18:00,11)};
+\end{axis}
+\end{tikzpicture}
+\caption{How long an ASML dual crossing lasts. As more teams arrived, crossings shrank from over a second to about
+ten milliseconds (log scale).}
+\label{fig:race}
+\end{figure}
+
+\begin{numbers}[{Dual arbitrage in the simulator (26 Nov, busy hours)}]
+\begin{tabular}{@{}lccc@{}}
+Our latency & PnL in busy hours & One leg missed & Delta penalties\\
+\midrule
+1 ms & 18,225 & 2.3\% & $\sim$1.3k\\
+5 ms & 11,220 & 10.1\% & $\sim$4.9k\\
+20 ms & 5,273 & 21.0\% & $\sim$9.6k\\
+50 ms & 1,291 & 27.8\% & $\sim$12k\\
+\end{tabular}
+\end{numbers}
+
+\textbf{What this shows.} When crossings last 10--30 ms, anyone slower than a few milliseconds arrives after the
+opportunity is gone. Worse, if the first leg fills and the hedge misses, you're left with unhedged risk, which shows
+up as penalties. Our measured round trip is 1.2--1.4 ms when idle and about 3.4 ms under load, so we're competitive,
+but so is every team on the same servers.
+
+\subsection{Futures: cash-and-carry}
+
+On 26 Nov the futures bot sold all three ASML futures exactly 0.22 below $S\,e^{r\tau}$: March at 53.2 against a fair
+53.42, June 53.6 against 53.82, September 54.0 against 54.22. Buying the cheap future and shorting the stock locks
+in 0.22 per lot whatever ASML does. This \textbf{cash-and-carry} trade was 85\% of our profit in our first long live
+run. Later data showed the futures bots are wrong in \emph{both} directions, often by 0.3--0.6, which means positions
+can be recycled: buy cheap from one bot, sell expensive to another.
+
+\subsection{ETF against index futures}
+
+Since one index future is worth about four ETF shares, an ETF price away from $2.5 + 0.25X$ (with $X$ taken from the
+index futures) can be traded against the futures. Both legs live in the same ``index world'', so a slow drift of the
+whole index market doesn't hurt this trade.
+
+\begin{keyidea}[{Why taking alone isn't enough}]
+A taking opportunity belongs to whoever arrives first. Once many teams see the same mispricing, each one's share
+shrinks and the profit goes to the fastest. Taking stays in our engine, since a failed attempt costs only one
+action, but our main profit has to come from a source where being second still pays. That source is quoting.
+\end{keyidea}
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item In the 0.22 cash-and-carry trade, what exactly do you buy and sell, and why doesn't ASML's price matter?
+  \item Why do missed hedge legs grow so fast with latency?
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{Quoting strategies}
+\label{sec:quote}
+
+Instead of racing to hit mispriced orders, we rest our own quotes, at prices that are good for us, and let the
+uninformed taker bots come to us.
+
+\subsection{The quoting rule}
+
+For each quoted instrument we compute fair value, then place
+\[
+\begin{aligned}
+\text{ask} &= \max\bigl(\text{fair} + \text{floor},\ \text{best competing ask} - \text{tick}\bigr),\\
+\text{bid} &= \min\bigl(\text{fair} - \text{floor},\ \text{best competing bid} + \text{tick}\bigr).
+\end{aligned}
+\]
+In words: \textbf{be the best price by one tick, but never closer to fair than the floor}. Because the taker bot
+hits whoever is best (Figure~\ref{fig:will}), being best matters far more than the exact distance. The floor protects
+us in a price war: we follow competitors down only as far as it stays profitable.
+
+\subsection{Where the money is}
+
+Not every pool is worth the effort. For each taker bot, Table~\ref{tab:pools} gives the edge per hour available
+\emph{if we were always the best price}. That's a ceiling, not a forecast, but it ranks the opportunities.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Pool & Ceiling per hour & Share taken by other teams & Our status\\
+\midrule
+\inst{ASML\_DUAL} & $\sim$49k & 28\% (up to 58\% busy) & quoted\\
+Each ASML future (3) & $\sim$38k each & 29--46\% (up to 69\% busy) & quoted\\
+\inst{SAP\_DUAL} & $\sim$22k & 20\% (up to 45\% busy) & being added\\
+\inst{OB5X\_ETF} & $\sim$19k & 4\% & being built\\
+Index futures (3) & 2--7k each & 11\% & hedge only\\
+Standalone stocks & below 1k each & -- & off\\
+\bottomrule
+\end{tabular}
+\caption{Taker-bot pools on the competition exchange (3 Dec). Five pools hold nearly all of the money.}
+\label{tab:pools}
+\end{table}
+
+\subsection{Results}
+
+\begin{numbers}[{Futures quoting in the simulator (competition exchange, 292 minutes)}]
+\begin{tabular}{@{}lcccc@{}}
+Configuration & PnL at 2 ms & PnL at 5 ms & Edge per lot & Time at best\\
+\midrule
+Taking only (old engine) & 124,029 & 109,751 & -- & --\\
++ futures quoting, floor 0.05 & 139,542 & 135,487 & 0.139 & 49\%\\
++ futures quoting, floor 0.15 & 187,748 & 182,801 & 0.224 & 36\%\\
+\end{tabular}
+\end{numbers}
+
+Quoting adds 51--67\%, and it is less sensitive to latency than taking: going from 2 to 5 ms costs it 5k instead of
+14k. A wider floor earns more per fill and gets fewer fills, and in this data more edge per fill won.
+
+\subsection{Adverse selection: the danger of quoting}
+
+A resting quote is a free option for anyone faster than you. When ASML jumps, your dual quote is briefly at the old
+price, and a fast trader hits it just before you can pull it. In our first live run, the dual quotes were filled at
+good prices most of the time (+0.05 to +0.20 per lot) but picked off whenever ASML jumped (-0.14 to -0.21 per lot).
+The net was roughly zero. The cure is speed: \textbf{pull and requote the moment fair value moves}. Quotes on the
+taker bots are safer than quotes on the duals, because the taker bots are uninformed; the danger comes from fast
+students reacting to ASML moves.
+
+\subsection{The ETF: an uncontested pool}
+
+The ETF's 500-lot taker sends about 608,000 lots per hour, and other teams capture only 4\% of it. With the real
+index weights the ETF sits right on its stock-based fair (mean offset +0.01), so its fair value is simple. The ETF
+makers quote $\pm0.10$, so our quotes sit just inside at a floor of 0.03--0.09. The hedge is the index futures, which
+use separate capacity from the ASML group. That makes the ETF additive to everything else.
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item Why does the quoting rule use a \emph{floor} rather than a fixed distance from fair?
+  \item Why can a resting quote lose money even when it's on the right side of fair at the moment you place it?
+  \item Why might the ETF be uncontested? (Hint: compare its taker size with the position limit.)
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{Inventory and hedging}
+\label{sec:hedge}
+
+Every quote that fills leaves us with a position. How cheaply we carry and remove that risk decides whether quoting
+pays, especially once teams compete prices down.
+
+\subsection{Delta}
+
+\textbf{Delta} is how much your position's value changes when the underlying moves by 1. A share of ASML has delta 1;
+a future about 1.01; an ETF share $0.25 \times w_i/1000$ in each index stock; an option between 0 and 1 (Part 11).
+Instruments that all move with the same underlying form a \textbf{delta group}: ASML, \inst{ASML\_DUAL}, the three
+futures and the ASML options are one group. What matters is the group's \emph{total} delta, not each position on its
+own.
+
+\subsection{What full hedging costs}
+
+Our first engine hedged every fill immediately and completely. The live logs showed what that costs:
+
+\begin{numbers}[{Live run, 117 minutes, about 33k PnL per hour}]
+43\% of all hedge volume in ASML and \inst{ASML\_DUAL} was reversed within 5 seconds: we bought to hedge one fill,
+then sold again to hedge the next one. That was 160,000 lots traded for nothing, costing about 11,100, or
+\textbf{17\% of the total PnL}.
+\end{numbers}
+
+The fills come in random directions, so much of the delta cancels by itself if you just wait.
+
+\subsection{Band hedging}
+
+Instead of hedging every fill, we let the group delta float inside a band and only hedge when it leaves the band,
+and then only back to the inner edge, not to zero.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.9\linewidth,height=6cm,xlabel={Time},ylabel={Group delta (lots)},xmin=0,xmax=60,ymin=-90,ymax=90,
+  xtick=\empty,ytick={-70,-40,0,40,70},grid=major,grid style={grey!15}]
+\fill[acc!8] (axis cs:0,-40) rectangle (axis cs:60,40);
+\addplot[dashed,warn,thick,domain=0:60] {70}; \addplot[dashed,warn,thick,domain=0:60] {-70};
+\addplot[dotted,acc,thick,domain=0:60] {40}; \addplot[dotted,acc,thick,domain=0:60] {-40};
+\addplot[ink,thick] coordinates {(0,0) (3,20) (6,10) (9,35) (12,25) (14,55) (17,48) (20,74)};
+\addplot[askc,very thick,-{Stealth}] coordinates {(20,74) (20,40)};
+\addplot[ink,thick] coordinates {(20,40) (23,25) (26,30) (29,5) (32,-15) (35,-5) (38,-30) (41,-50) (44,-45) (47,-72)};
+\addplot[askc,very thick,-{Stealth}] coordinates {(47,-72) (47,-40)};
+\addplot[ink,thick] coordinates {(47,-40) (50,-20) (53,-30) (56,-5) (60,10)};
+\node[font=\footnotesize,warn,anchor=west] at (axis cs:0.5,78) {hedge trigger $\pm70$};
+\node[font=\footnotesize,acc,anchor=west] at (axis cs:0.5,48) {hedge back to $\pm40$};
+\node[font=\footnotesize,askc,anchor=west] at (axis cs:21,60) {aggressive hedge};
+\end{axis}
+\end{tikzpicture}
+\caption{Band hedging. Fills move the group delta randomly; most of it cancels inside the band. Only when it crosses
+$\pm70$ do we hedge, and only back to $\pm40$.}
+\label{fig:band}
+\end{figure}
+
+Why stop at the inner edge? Because the next fills are as likely to bring delta back towards zero as to push it
+further, so hedging all the way to zero often buys a hedge you'll undo a moment later. In the simulator, a band of
+40/70 with a 0.15 floor was the best configuration, and hedge volume fell from 716k to 398k lots.
+
+\subsection{Hedging through quotes}
+
+Inside the band there's no rush, so we can hedge passively: if the group is long, we make our asks slightly more
+attractive and our bids slightly less. The next taker-bot trade then reduces our position, and we \emph{earn} the
+spread on the hedge instead of paying it. This is \textbf{skew}. Market-making theory (Avellaneda and Stoikov) gives
+it a precise form: quote around a \textbf{reservation price} that is shifted against your inventory,
+\[
+r = \text{fair} - q\,\gamma\,\sigma^2\,(T-t),
+\]
+where $q$ is your inventory, $\gamma$ your risk aversion and $\sigma$ the volatility. The more inventory and the more
+volatile the market, the further you lean.
+
+\subsection{Capacity has a price}
+
+With a 100-lot limit, holding a position blocks the next opportunity in that direction. So whether to close a
+position isn't just ``is this exit profitable?'' but ``is the edge I give up smaller than what the freed capacity
+will earn?''. We tested an exit threshold that depends on how full we are,
+\[
+\text{exit edge} = \text{min\_edge}\times\Bigl(1 - \tfrac{2|p|}{p_{\max}}\Bigr),
+\]
+demanding full edge when nearly empty, zero at half full, and accepting a small loss near the limit. It gained 10\%
+on the tuning window but lost 5\% on the test window, so it is off by default. The idea is right; the gain is
+fragile.
+
+\subsection{A cautionary tale: TSLA}
+
+All 55 delta penalties in one simulator run came from TSLA. Hedging an index future in the stocks needs about 2.2
+TSLA per future, so index hedges piled up in TSLA, which has nothing in its own group to offset it. Capping solo
+stocks at 95 lots removed every penalty (455 on the test window) at no visible cost, and index exposure is now hedged
+only in index futures.
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item Why does hedging every fill to zero waste money when fills arrive in random directions?
+  \item In the band diagram, why is hedging back to $\pm40$ better than hedging back to 0?
+  \item What does the reservation-price formula say you should do when long and volatility rises?
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{Adaptive quoting: the bandit}
+
+The best floor depends on how hard other teams compete, and that changes during the day: bots alone at night, up to
+70\% competition in the afternoon. So instead of fixing the floor, the engine learns it.
+
+\subsection{The problem as a bandit}
+
+A \textbf{multi-armed bandit} is a repeated choice between options (``arms'') whose payoffs you only learn by trying
+them. Here each arm is a floor level, e.g.\ 0.10, 0.15, 0.20, 0.25 or 0.30 for the ASML futures. Every 30-second
+epoch the engine quotes one level and measures
+\[
+\text{reward} = \frac{1}{\text{minute}}\Bigl(\sum_{\text{fills}} \text{edge}\times\text{lots} \;-\; \text{hedge cost} \;-\; \text{5-second markout}\Bigr).
+\]
+The markout term charges us for fills that the price immediately moved against.
+
+\subsection{Thompson sampling with forgetting}
+
+For each level we keep a running mean and variance of the reward, weighting recent epochs more (half-life 10 epochs,
+about 5 minutes) because competitors change. Each epoch, we draw one plausible value per level from its distribution
+and pick the highest. Levels we know little about have wide distributions and get tried occasionally; levels that
+are clearly worse are rarely picked. This balances \textbf{exploration} (learning) and \textbf{exploitation}
+(earning) without hand-tuning.
+
+Guardrails keep it safe: move at most one level per epoch, never below the measured hedge cost, and no exploring when
+the position is above 80\% of the limit.
+
+\subsection{Why it doesn't slow us down}
+
+The learning happens in a \textbf{slow path} every 30 seconds. The \textbf{fast path}, which runs on every market
+event, only reads the current floor: one number. Figure~\ref{fig:arch} shows where each sits.
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item Why does the reward subtract the markout?
+  \item What goes wrong if the bandit never forgets old epochs?
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{Speed and engineering}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\small,
+  b/.style={draw,rounded corners=3pt,align=center,minimum height=0.95cm,inner sep=4pt,fill=white,text width=8.4cm},
+  ar/.style={-{Stealth},thick,grey}]
+  \node[b,fill=soft] (ex) at (0,0) {Exchange: order events and books};
+  \node[b,fill=acc!12,draw=acc] (fv) at (0,-1.7) {Fair value\\\footnotesize bot pair-mids, formulas};
+  \node[b] (mods) at (0,-3.6) {Strategy modules\\\footnotesize dual arb $\cdot$ futures takers $\cdot$ futures \& dual quoting $\cdot$ ETF quoting $\cdot$ options};
+  \node[b,fill=bidc!8,draw=bidc] (alloc) at (0,-5.6) {Allocator\\\footnotesize rank by edge $\cdot$ capacity $\cdot$ group delta band $\cdot$ action budget};
+  \node[b,fill=askc!8,draw=askc] (guard) at (0,-7.4) {Guard\\\footnotesize position \& rate limits $\cdot$ price limit $\cdot$ kill switch $\cdot$ reconnect};
+  \node[b,fill=soft] (ex2) at (0,-9.0) {Exchange: orders out};
+  \node[b,fill=warn!10,draw=warn,text width=2.6cm] (slow) at (7.6,-4.6) {Slow path\\\footnotesize every 30 s:\\\footnotesize bandit floors,\\\footnotesize statistics};
+  \draw[ar] (ex) -- (fv); \draw[ar] (fv) -- (mods);
+  \draw[ar] (mods) -- node[right,font=\footnotesize] {opportunities} (alloc);
+  \draw[ar] (alloc) -- node[right,font=\footnotesize] {orders} (guard); \draw[ar] (guard) -- (ex2);
+  \draw[ar,dashed,warn] (slow.north) |- node[pos=0.8,above,font=\footnotesize] {floors} (mods.east);
+  \draw[ar,dashed,warn] (alloc.east) -| node[pos=0.3,below,font=\footnotesize] {fills} (slow.south);
+  \node[font=\footnotesize\itshape,grey,rotate=90] at (-5.3,-4.5) {fast path: every market event};
+\end{tikzpicture}
+\caption{The engine. Market events flow down the fast path in microseconds; learning runs alongside in the slow path.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Modules report, one allocator decides}
+
+Each strategy module only \emph{reports} opportunities: instrument, side, size, edge, and the hedge it needs. One
+allocator ranks them all by edge and spends capacity and actions on the best ones first. This is what lets very
+different strategies share one account without fighting over limits.
+
+\subsection{Reacting to events, not a timer}
+
+The client keeps the latest books locally, pushed by the exchange, so reading a price costs nothing; only order
+actions wait for a reply. Our first runner polled in a loop, and hedges went out 15--80 ms after fills. The current
+runner wakes up on every market event and sends several order actions at once instead of waiting for each reply
+(about one round trip for a batch instead of one per action).
+
+\subsection{Failure modes we found and fixed}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\textbf{Bug} & \textbf{What happened and the fix}\\
+\midrule
+Rate-limit burst & A flatten script deleted orders on all 37 instruments at once and got disconnected. Every exchange call
+counts, even a delete of nothing; all actions now pass one limiter.\\
+Kill switch undoing hedges & On a kill, the guard closed ASML and its dual as a pair, ignoring futures, leaving 196 lots
+unhedged. It now closes the whole group's delta.\\
+Owed hedges as room & Hedges not yet sent were counted as free capacity, causing limit breaches. Now counted as risk.\\
+Amend race & Shrinking a quote while a fill was in flight could breach the limit. Such quotes are deleted instead.\\
+Orphaned quotes & A refused delete left an untracked order at a stale price. Untracked orders are now deleted.\\
+Engine vs.\ guard rates & The engine planned actions the guard then refused (871 in 5 minutes). The engine now counts the
+guard's window.\\
+Reconnects & Reconnecting reused a dead client and crashed. Each reconnect uses a fresh client and stops if blacklisted.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{keyidea}[{Reliability is a strategy}]
+When everyone's strategies are similar, a disconnect or a stale order costs more than a clever idea earns. Most of
+these bugs only showed up under load, which is why every live run is followed by a log analysis.
+\end{keyidea}
+
+%=====================================================================
+\section{Competition and game theory}
+
+\subsection{When everyone has the same insight}
+
+Every team has strong tools, so the patterns in this document won't stay secret. If everyone quotes for the taker bots,
+they undercut each other, and edges fall until they reach the costs of the \emph{cheapest} player. What lasts:
+
+\begin{enumerate}
+  \item \textbf{Lowest cost per fill.} Band hedging and hedging through quotes are structural advantages: the cheapest
+  carrier of risk can quote tightest and still earn.
+  \item \textbf{Speed and queue position.} At the same price, first in line gets the fill.
+  \item \textbf{Breadth.} Spread across all five big pools and move capacity to where competition is weakest.
+  \item \textbf{Other players as bots.} Other teams' algorithms are predictable too. A quarter of their futures quotes are on
+  the wrong side of fair (stale), and our takers pick those off. When the taker bot hits the futures, every team that got
+  filled hedges in ASML within milliseconds, which is predictable one-way flow to lean against.
+  \item \textbf{Reliability.} See the previous part.
+\end{enumerate}
+
+\subsection{Defending against sabotage}
+
+A team could run a bot that deliberately trades badly, to distort others' PnL. Our defences: judge strategies by edge
+against our own fair value and by markouts rather than raw PnL; take fair value from the maker bots rather than the
+book, so absurd quotes don't move it; clamp every quote at fair $\pm$ floor; and judge the kill switch on a 20-second
+average so a marking spike can't trigger it.
+
+\subsection{Where the line is}
+
+Exploiting a predictable bot is fair game here; the organisers built them to be exploited. But in real markets, placing
+orders to move prices or mislead others is market manipulation and illegal, and deliberately sabotaging other
+participants' practice isn't in the spirit of an academy. We also tested whether pushing the bots' prices could pay:
+moving the index makers by one tick would take about 150 lots of their inventory at a cost of about 37, for a one-tick
+gain. It doesn't pay anyway.
+
+%=====================================================================
+\section{Options}
+
+Options are traded by a teammate, but they sit in the same engine and the same delta groups, so everyone should
+understand them.
+
+\subsection{What an option is}
+
+A \textbf{call} is the right, not the obligation, to buy the underlying at a fixed price, the \textbf{strike} $K$, at
+expiry. A \textbf{put} is the right to sell at $K$. At expiry a call is worth $\max(S-K,\,0)$ and a put
+$\max(K-S,\,0)$. Optibook's options are European (exercised only at expiry) and pay no dividends.
+
+Before expiry an option is worth more than its \textbf{intrinsic value} (what it would pay if exercised now), because
+the price can still move in its favour while losses are capped at zero. That extra is the \textbf{time value}.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.85\linewidth,height=6.3cm,xlabel={ASML price $S$},ylabel={Call value},xmin=10,xmax=160,ymin=0,ymax=120,
+  grid=major,grid style={grey!20},legend pos=north west,legend style={font=\footnotesize,draw=none}]
+\addplot[askc,thick,domain=10:160,samples=200] {max(x-75,0)};
+\addlegendentry{value at expiry: $\max(S-75,0)$}
+\addplot[acc,very thick] coordinates {(10,1.98) (15,3.99) (20,6.41) (25,9.12) (30,12.08) (35,15.22) (40,18.53) (45,21.98) (50,25.54) (55,29.20) (60,32.95) (65,36.78) (70,40.68) (75,44.64) (80,48.66) (85,52.73) (90,56.84) (95,61.00) (100,65.20) (105,69.44) (110,73.70) (115,78.00) (120,82.33) (125,86.69) (130,91.07) (135,95.47) (140,99.89) (145,104.34) (150,108.81) (155,113.29) (160,117.79)};
+\addlegendentry{value today (Black-Scholes, $\sigma=3.0$)}
+\addplot[only marks,mark=*,mark size=2.5pt,ink] coordinates {(73,43.05)};
+\node[font=\footnotesize,anchor=west] at (axis cs:75,36) {$S=73$: 43.05 (traded at 43.2)};
+\end{axis}
+\end{tikzpicture}
+\caption{The ASML 75 call on 27 Nov. With 300\% volatility, almost all of its value is time value.}
+\label{fig:call}
+\end{figure}
+
+\subsection{Black-Scholes}
+
+Under the Black-Scholes assumptions, which the course says hold exactly on Optibook, a European call is worth
+\[
+C = S\,N(d_1) - K e^{-r\tau} N(d_2),\qquad
+d_1 = \frac{\ln(S/K) + (r + \tfrac12\sigma^2)\tau}{\sigma\sqrt{\tau}},\qquad d_2 = d_1 - \sigma\sqrt{\tau},
+\]
+where $N$ is the standard normal distribution and $\sigma$ the volatility. Every input is known except $\sigma$, which is
+why traders quote options in volatility terms. On Optibook, $\sigma=3.0$ for ASML options: Black-Scholes gives the 75
+call at 43.05 and the 75 put at 44.36, against traded prices of 43.2 and 44.2. For the OB5X options the instrument file
+gives $\sigma=1.5$, which still needs the same check.
+
+\subsection{Put-call parity}
+
+A call minus a put at the same strike behaves exactly like owning the stock and owing $K$ at expiry. So, without any model,
+\[
+C - P = S - K e^{-r\tau}.
+\]
+If prices break this, buying the cheap side and selling the expensive side locks in the difference. On Optibook it holds
+almost exactly (ASML 75: $C-P\approx-1.0$ against $S-Ke^{-r\tau}\approx-1.2$), so there's little to earn from it.
+
+\subsection{The Greeks: what moves an option}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+Greek & Definition & Meaning for a market maker\\
+\midrule
+Delta $\Delta$ & $\partial V/\partial S$ & Shares needed to hedge one option; roughly the probability of ending in the money. The ASML 75
+call has $\Delta\approx0.79$.\\
+Gamma $\Gamma$ & $\partial^2 V/\partial S^2$ & How fast delta changes. High gamma means the hedge goes stale quickly.\\
+Theta $\theta$ & $\partial V/\partial t$ & Time value lost per day as expiry approaches.\\
+Vega $\nu$ & $\partial V/\partial\sigma$ & Value change per unit of volatility.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{What an options market maker really trades}
+
+After hedging delta, the stock price no longer matters to first order. What remains is \textbf{volatility}. A long option
+position has positive gamma: when $S$ rises the option gains delta, which you sell; when $S$ falls it loses delta, which you
+buy back. Hedging repeatedly makes you sell high and buy low, earning money from the movement itself. That income is
+\textbf{realised volatility}; the premium you paid is \textbf{implied volatility}. Buying options pays if the market moves more
+than the price implied; selling pays if it moves less. A market maker therefore tries to buy volatility cheap and sell it
+expensive, collecting a credit on each side.
+
+\subsection{Options on Optibook}
+
+\begin{itemize}
+  \item With $\sigma$ fixed and Black-Scholes exact, there is no smile to fit, and fair value is cheap to compute on every tick.
+  \item Quote around Black-Scholes fair with a credit per option, rounded away from mid to the 0.1 tick. A sensible credit
+  grows with the option's vega and gamma and with the cost of hedging its delta.
+  \item Option deltas go into the existing delta groups: ASML options with the ASML futures, OB5X options with the ETF and index
+  futures. They compete for the same capacity, so the allocator decides between them by edge.
+  \item The delta penalty applies to the whole group, so a large option position needs its delta covered by the group, not on
+  its own.
+\end{itemize}
+
+\begin{selfcheck}
+\begin{enumerate}[nosep]
+  \item Why is an option worth more than its intrinsic value before expiry?
+  \item You're long a delta-hedged call and ASML swings up and down a lot. Do you make or lose money, and why?
+  \item Why don't Optibook's options need a volatility smile?
+\end{enumerate}
+\end{selfcheck}
+
+%=====================================================================
+\section{Reference}
+
+\subsection{Key numbers}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}X l@{}}
+\toprule
+Measure & Value\\
+\midrule
+Order round trip, idle / under load & 1.2--1.4 ms / $\sim$3.4 ms (p99 $\sim$18 ms)\\
+Median life of a resting order & 0.6 s\\
+Dual crossing duration, quiet / busy & $\sim$1.3 s / 11--29 ms\\
+Futures taker bot & 50 lots, $\sim$54 / min per expiry, uninformed\\
+ETF taker bot & 500 lots, $\sim$57 / min, 4\% contested\\
+Live PnL rate, first long run & $\sim$33k / hour\\
+Hedge volume reversed within 5 s & 43\% (cost 17\% of PnL)\\
+Futures quoting gain (sim) & +51\% at 2 ms, +67\% at 5 ms\\
+Option volatility (ASML / OB5X) & 3.0 / 1.5\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Glossary}
+
+\begin{description}[style=nextline,itemsep=0.1em,font=\bfseries]
+  \item[Adverse selection] Being filled mostly when the trade is bad for you, because the counterparty knows more.
+  \item[Arbitrage] Buying and selling related instruments to lock in a price difference without risk.
+  \item[Basis] Future price minus spot price.
+  \item[Capacity] Room left under the position limit.
+  \item[Delta group] Instruments that move with the same underlying; risk is measured on their total.
+  \item[Edge] Distance of a trade from fair value, in your favour.
+  \item[Floor] The minimum edge at which we're willing to quote.
+  \item[IOC] Immediate-or-cancel order; takes liquidity, never rests.
+  \item[Markout] How the price moved after a fill; negative means you were picked off.
+  \item[Maker / taker] Who rests the order versus who trades against it.
+  \item[Pennying] Improving the best price by one tick to get filled first.
+  \item[Queue position] Your place in line among orders at the same price.
+  \item[Skew] Shifting your quotes against your inventory to work it off.
+\end{description}
+
+\subsection{Lessons worth telling in an interview}
+
+\begin{enumerate}
+  \item \textbf{Reverse-engineering the market beats guessing.} We identified every bot by its order size and rhythm, found
+  an uninformed taker with a flat willingness curve, and built around it.
+  \item \textbf{Measure costs, not just profits.} 17\% of PnL was going into hedges that would have cancelled anyway; band hedging
+  got most of it back.
+  \item \textbf{Size the prize first.} A clever inventory-skew finding added 3\%; ranking all pools showed where the money
+  actually was.
+  \item \textbf{Test out of sample.} The utilisation exit gained 10\% on one window and lost 5\% on the next.
+  \item \textbf{Edges decay under competition.} Crossings shrank from seconds to milliseconds within one afternoon. Durable edge
+  comes from cost, speed and reliability, not from a pattern others can also find.
+\end{enumerate}
+
+\end{document}

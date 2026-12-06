@@ -42,6 +42,54 @@ def _type(inst):
     return getattr(t, "name", t)
 
 
+HEDGED_LIMIT = 90
+ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625}
+
+
+class _HedgedExposure:
+    """Bounds over every combination of fills of working and newly queued orders."""
+
+    def __init__(self, engine):
+        exchange = engine._ex
+        self.legs = {stock: [(stock, 1.0)] for stock, definition in engine.defs.items()
+                     if _type(definition) == "STOCK"}
+        self.legs["OB5X_ETF"] = list(ETF_HEDGE_WEIGHTS.items())
+        positions = exchange.get_positions()
+        self.low = {stock: float(positions.get(stock, 0)) for stock in self.legs if stock != "OB5X_ETF"}
+        self.high = self.low.copy()
+        for inst in self.legs.keys() & engine.defs.keys():
+            if inst == "OB5X_ETF":
+                for stock, weight in self.legs[inst]:
+                    value = positions.get(inst, 0) * weight
+                    self.low[stock] = self.low.get(stock, 0.0) + value
+                    self.high[stock] = self.high.get(stock, 0.0) + value
+            orders = exchange.get_outstanding_orders(inst)
+            for order in orders.values():
+                self.reserve(inst, order.side, order.volume)
+            for side in ("bid", "ask"):
+                oid = engine._quotes.get((inst, side))
+                if oid is not None and oid not in orders:
+                    self.reserve(inst, side, engine._quote_left.get(oid, 0))
+
+    def room(self, inst, side, volume):
+        bounds = self.high if side == "bid" else self.low
+        sign = 1 if side == "bid" else -1
+        for stock, weight in self.legs.get(inst, ()):
+            volume = min(volume, math.floor((HEDGED_LIMIT - sign * bounds.get(stock, 0.0) + 1e-9) / weight))
+        return max(0, volume)
+
+    def over_limit(self, inst, side):
+        bounds = self.high if side == "bid" else self.low
+        sign = 1 if side == "bid" else -1
+        return any(sign * bounds.get(stock, 0.0) > HEDGED_LIMIT + 1e-9 for stock, _ in self.legs.get(inst, ()))
+
+    def reserve(self, inst, side, volume):
+        bounds = self.high if side == "bid" else self.low
+        sign = 1 if side == "bid" else -1
+        for stock, weight in self.legs.get(inst, ()):
+            bounds[stock] = bounds.get(stock, 0.0) + sign * weight * volume
+
+
 @dataclass
 class Opp:
     module: str
@@ -1367,6 +1415,7 @@ class FVEngine:
         self._inflight = {}                  # instrument -> (order id, sent ns) of the last hedge IOC
         self._quotes = {}                    # (instrument, side) -> order id
         self._quote_px = {}                  # quote order id -> price (the order update may not be in yet)
+        self._hedged_exposure = None
         self._quote_left = {}                # quote order id -> lots not yet filled (a fully filled quote is gone,
                                              # even before its order update; it must not block its own hedge)
         self._hold = {}                      # (instrument, side) -> ns until which we do not quote it
@@ -1384,6 +1433,8 @@ class FVEngine:
 
     # ---- bookkeeping ----
     def _setup(self, exchange):
+        if not hasattr(exchange, "sim_time_ns") and any(m.name == Bot625Taker.name for m in self.modules):
+            raise ValueError("bot625_taker is disabled live pending a verified per_underlying_hedged weight matrix")
         self.defs = exchange.get_instruments()
         for m in self.modules:
             m.setup(self.defs)
@@ -1707,6 +1758,7 @@ class FVEngine:
         ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
         ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         self._ctx = ctx
+        self._hedged_exposure = None
         self._send_hedges(exchange, ctx, now)
         opps = [o for m in self.modules for o in m.opportunities(ctx)]
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
@@ -1768,6 +1820,11 @@ class FVEngine:
         if hasattr(exchange, "batch"):
             return exchange.batch()
         return _SyncBatch(exchange, on_action=lambda: setattr(self, "_pc", None))
+
+    def _exposure(self):
+        if self._hedged_exposure is None:
+            self._hedged_exposure = _HedgedExposure(self)
+        return self._hedged_exposure
 
     def _send_hedges(self, exchange, ctx, now):
         batch, sent = self._batch(exchange), []
@@ -1863,6 +1920,13 @@ class FVEngine:
                 if fl and now - fl[1] < self.hedge_wait_ns:
                     continue    # owed moved; sent once the leg's last hedge has settled
             lots, side, px = h
+            if inst == "OB5X_ETF" or _type(self.defs[inst]) == "STOCK":
+                exposure = self._exposure()
+                size = exposure.room(inst, side, abs(lots))
+                if size == 0:
+                    continue
+                exposure.reserve(inst, side, size)
+                lots = size if side == "bid" else -size
             self._sent.append(now_ns(exchange))
             sent.append((inst, batch.insert(inst, price=px, volume=abs(lots), side=side, order_type="ioc")))
             if self._hedge_csv is not None:
@@ -1912,6 +1976,8 @@ class FVEngine:
                 skip(o, "self_trade")
                 continue
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
+            if o.instrument == "OB5X_ETF" or _type(self.defs[o.instrument]) == "STOCK":
+                size = self._exposure().room(o.instrument, o.side, size)
             if exit_cap is not None:
                 size = min(size, exit_cap)
             plan_ok = None
@@ -1941,6 +2007,8 @@ class FVEngine:
             plans = [plan_ok] + [p for p in o.plans if p is not plan_ok] if o.plans else []
             if o.group:
                 plans = o.plans
+            if o.instrument == "OB5X_ETF" or _type(self.defs[o.instrument]) == "STOCK":
+                self._exposure().reserve(o.instrument, o.side, size)
             r = self._send(exchange, exchange.insert_order, o.instrument, price=o.price, volume=size, side=o.side,
                            order_type="ioc")
             self.stats[o.module]["takes"] += 1
@@ -1992,6 +2060,7 @@ class FVEngine:
         """Decide every quote action and queue it on the batch (deletes before the inserts that
         replace them). A replacing insert is sized as if the old quote could still fill completely:
         live, the delete and insert are in flight together."""
+        exposure = self._exposure()
         want = {}
         for o in sorted(opps, key=lambda o: -o.edge):
             want.setdefault((o.instrument, o.side), o)
@@ -2050,6 +2119,12 @@ class FVEngine:
                     self._quotes.pop((inst, side), None)
                 continue
             if cur and abs(cur.price - o.price) < 1e-9:
+                # The old order can fill before its amend takes effect.
+                if exposure.over_limit(inst, side):
+                    self._sent.append(now)
+                    batch.delete(inst, order_id=oid)
+                    self._quotes.pop((inst, side), None)
+                    continue
                 if size != cur.volume:
                     if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
                         size = max(cur.volume, size - cur.volume)
@@ -2060,8 +2135,9 @@ class FVEngine:
                         batch.delete(inst, order_id=oid)
                         self._quotes.pop((inst, side), None)
                         continue
-                    if size != cur.volume:
+                    if size != cur.volume and exposure.room(inst, side, size) == size:
                         self._sent.append(now)
+                        exposure.reserve(inst, side, size)
                         batch.amend(inst, order_id=oid, volume=size)
                         if oid in self._quote_left:   # amend sets the remaining volume
                             self._quote_left[oid] = size
@@ -2073,6 +2149,10 @@ class FVEngine:
                 self._quotes.pop((inst, side), None)
                 if size < 1 or self._used(now) >= self.budget:
                     continue
+            size = exposure.room(inst, side, size)
+            if size < 1:
+                continue
+            exposure.reserve(inst, side, size)
             self._sent.append(now)
             self._batch_new[(inst, side)] = size
             self._batch_sizes[(inst, side)] = size
