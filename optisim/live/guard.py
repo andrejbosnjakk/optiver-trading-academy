@@ -44,6 +44,9 @@ Logs (CSV, flushed on every line so they can be downloaded mid-run), in log_dir:
   events.csv   connects, disconnects, kill switch
   rate.csv     per second with any action: requests sent (incl. reconnects), refused by the local rate
                limit, the budget, and the requests per instrument
+  limits.csv   every exchange risk-limit notification (optibook logs them: "Notification [limit-checker]"): one row
+               per breached limit with its value, and all our positions at that moment (json). The exchange
+               force-reduces positions to 90% of the limit at 2% worse than fair on every breach.
   social.csv   every social media post (poll_new_social_media_feeds): recv_ns = when we polled it (at most
                check_every_ms after arrival), exch_ns = the exchange's timestamp, full post and meta_data.
                Passive: nothing trades on it.
@@ -52,7 +55,10 @@ Standalone file (no optisim imports): copy it next to live_runner.py in the clou
 """
 import asyncio
 import csv
+import json
+import logging
 import math
+import re
 import os
 import sys
 import threading
@@ -408,6 +414,34 @@ class SafeExchange:
         return None if r.success else r
 
 
+class _LimitHandler(logging.Handler):
+    """Captures optibook's limit-checker notifications (logged on its network thread) into limits.csv."""
+    LINE = re.compile(r"instrument=(\S+) limit_name=(\S+) limit_value=([-\d.]+), your_value=([-\d.eE]+)")
+
+    def __init__(self, guard):
+        super().__init__(logging.INFO)
+        self.g = guard
+
+    def emit(self, record):
+        try:
+            msg = record.getMessage()
+            if "Notification [" not in msg:
+                return
+            t = time.time_ns()
+            kinds = re.findall(r"^\[(\w+)\]\s*$", msg, re.M)          # e.g. [per_underlying_hedged]
+            kind = ",".join(kinds)
+            try:
+                pos = {k: v for k, v in self.g.exchange.get_positions().items() if v} if self.g.exchange else {}
+            except Exception:
+                pos = {}
+            rows = self.LINE.findall(msg)
+            self.g.limit_breaches += 1
+            for inst, name, lim, val in rows or [("", "", "", "")]:
+                self.g._limits.write([t, _utc(t), kind, inst, name, lim, val, json.dumps(pos, sort_keys=True)])
+        except Exception:      # logging must never break the client
+            pass
+
+
 class Guard:
     def __init__(self, strategy, max_pos=30, max_loss=500.0, max_disconnects=2, max_actions_per_s=20,
                  log_dir="logs", pnl_every_s=1.0, duration_s=None, shutdown_timeout_s=10.0,
@@ -453,6 +487,11 @@ class Guard:
         self._rate_sec, self._rate_n = None, {}
         self._social = _Csv(os.path.join(log_dir, "social.csv"),
                             ["recv_ns", "recv_utc", "exch_ns", "exch_utc", "post", "meta_data"])
+        self._limits = _Csv(os.path.join(log_dir, "limits.csv"),
+                            ["time_ns", "time_utc", "kind", "instrument", "limit_name", "limit_value", "value",
+                             "positions"])
+        self.limit_breaches = 0
+        logging.getLogger("optibook").addHandler(_LimitHandler(self))
         self._seen_posts = deque(maxlen=5000)   # (exchange ns, post): a fresh client after a reconnect may repeat
         self._pnl = None   # opened at the first snapshot, when the instrument list is known
 

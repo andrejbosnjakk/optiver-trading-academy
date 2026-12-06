@@ -1297,7 +1297,7 @@ class FVEngine:
                  hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None, idx_band=None, skew=None,
                  bandit=False, fixed_level=None, epoch_s=30.0, index_weights=None, log_dir=None,
                  keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0,
-                 drop_duals="ASML_DUAL:8,SAP_DUAL:12", fair_drop_625=True, fair_source="books"):
+                 drop_duals="ASML_DUAL:8,SAP_DUAL:12", fair_drop_625=True, fair_source="books", risk_cap=85.0):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -1331,6 +1331,7 @@ class FVEngine:
         fair_source: 'books' = the bots' quotes inferred from aggregated books + trade ticks (BookBots; all the live
         client gives); 'orders' = the per-order feed (offline only: SimExchange(order_feed=True))."""
         self.band = _pair(band)
+        self.risk_cap = risk_cap      # bot625_taker: cap on an index constituent's exchange-side hedged delta
         self.idx_band = _pair(idx_band) or self.band or (40.0, 70.0)
         self.skew = skew
         self.bandit, self.fixed_level, self.epoch_s, self.bandit_hl = bandit, fixed_level, epoch_s, bandit_hl
@@ -1717,7 +1718,22 @@ class FVEngine:
         group: then only up to the band's upper bound (no band: 0), so it never triggers a band hedge."""
         b = self._grp_of.get(inst)
         if b is None:
-            return float("inf")
+            idx_w = self.fair.w.get(inst)
+            if not idx_w:
+                return float("inf")
+            # The exchange's live limit-checker (per_underlying_hedged, logs9) counts an index constituent's delta as
+            # position + weight/divisor * 0.0625 * OB5X_ETF position (TSLA, NVDA: exact to 1e-9 over 10 notifications);
+            # index futures assumed 4x the ETF per lot (never held in logs9). Breach = instant forced cut at 2%.
+            pos = self._positions()
+            v = pos.get(inst, 0)
+            for n, d in self.defs.items():
+                t = _type(d)
+                if t == "INDEX_TRACKING_ETF":
+                    v += idx_w * 0.0625 * pos.get(n, 0)
+                elif t == "INDEX_FUTURE":
+                    v += idx_w * 0.25 * pos.get(n, 0)
+            sgn = 1 if side == "bid" else -1
+            return max(0.0, self.risk_cap - sgn * v)
         band = self._band_of(b)
         if not band:
             return 0.0
