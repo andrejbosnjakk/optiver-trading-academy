@@ -68,6 +68,8 @@ def build(argv=None):
     params = {k: parse_value(v) for k, v in params.items()}
     if "position_limit" in inspect.signature(cls).parameters:
         params.setdefault("position_limit", a.max_pos)
+    if "max_actions_per_s" in inspect.signature(cls).parameters:
+        params.setdefault("max_actions_per_s", a.max_actions_per_s)
     guard = Guard(cls(**params), max_pos=a.max_pos, max_loss=a.max_loss, max_disconnects=a.max_disconnects,
                   max_actions_per_s=a.max_actions_per_s, log_dir=a.log_dir, duration_s=a.duration_s,
                   exchange_factory=_exchange_cls(), loss_avg_s=a.loss_avg_s,
