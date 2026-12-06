@@ -309,6 +309,12 @@ class SafeExchange:
     def hedged_breach_count(self):
         return self._g.hedged_breach_count
 
+    def hedged_reports_since(self, index):
+        return self._g._hedged_reports[index:]
+
+    def log_taker_recovery(self, event, detail):
+        self._g._event(self._ex, event, detail)
+
     def count_requests(self, n):
         """Requests sent outside the order API (connect: login + subscriptions)."""
         now = _clock(self._ex)
@@ -435,7 +441,11 @@ class _LimitHandler(logging.Handler):
             kinds = re.findall(r"^\[(\w+)\]\s*$", msg, re.M)          # e.g. [per_underlying_hedged]
             kind = ",".join(kinds)
             if "per_underlying_hedged" in kinds:
-                self.g.hedged_breach_count += 1
+                # Publish one immutable entry per notice, even when it has no parseable rows.
+                sections = re.split(r"^\[(\w+)\][ \t]*\r?$", msg, flags=re.M)
+                reported = frozenset(row[0] for name, body in zip(sections[1::2], sections[2::2])
+                                     if name == "per_underlying_hedged" for row in self.LINE.findall(body))
+                self.g._hedged_reports.append(reported)
             try:
                 pos = {k: v for k, v in self.g.exchange.get_positions().items() if v} if self.g.exchange else {}
             except Exception:
@@ -497,7 +507,7 @@ class Guard:
                             ["time_ns", "time_utc", "kind", "instrument", "limit_name", "limit_value", "value",
                              "positions"])
         self.limit_breaches = 0
-        self.hedged_breach_count = 0
+        self._hedged_reports = []
         logging.getLogger("optibook").addHandler(_LimitHandler(self))
         self._seen_posts = deque(maxlen=5000)   # (exchange ns, post): a fresh client after a reconnect may repeat
         self._pnl = None   # opened at the first snapshot, when the instrument list is known
@@ -549,6 +559,10 @@ class Guard:
         t = _clock(ex)
         self._events.write([t, _utc(t), event, detail])
         print(f"[guard] {_utc(t)} {event} {detail}", file=sys.stderr, flush=True)
+
+    @property
+    def hedged_breach_count(self):
+        return len(self._hedged_reports)
 
     def _log_fills(self, ex):
         for inst in ex.get_positions():

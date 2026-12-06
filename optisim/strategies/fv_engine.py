@@ -43,6 +43,7 @@ def _type(inst):
 
 
 HEDGED_LIMIT = 90
+TAKER_UNATTRIBUTED_CAP = 45
 ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625}
 
 
@@ -1797,7 +1798,8 @@ class FVEngine:
         Module instances, or {module name: kwargs}.
 
         taker_stocks and taker_position_cap: enable a guarded 625-taker configuration explicitly.
-        On the first hedged-limit notification the taker may reduce its positions without flipping them.
+        A hedged-limit notice pauses the taker for settlement, then unquarantined stocks resume.
+        Reported taker stocks remain reduction-only, and an unattributed notice lowers the resumed cap.
         band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
         is left alone while |delta| <= hi; beyond it, it is hedged back to lo, spread over X / X_DUAL by
         their room. Without a band every residual >= 1 lot is hedged (per-fill hedges + reconciliation).
@@ -1901,6 +1903,8 @@ class FVEngine:
         self._taker_sent = deque()           # bot625_taker IOC send times (last 5 s)
         self._taker_breaches_seen = 0
         self._taker_pause_until = 0
+        self._taker_quarantined = set()
+        self._taker_unattributed_notice = False
         self._taker_ioc_until = {}           # stock -> time to allow its last IOC fill to settle
 
     # ---- bookkeeping ----
@@ -1910,7 +1914,7 @@ class FVEngine:
             if (not self.taker_stocks or not set(self.taker_stocks) <= allowed
                     or not isinstance(self.taker_position_cap, int)
                     or not 1 <= self.taker_position_cap <= HEDGED_LIMIT
-                    or not hasattr(exchange, "hedged_breach_count")):
+                    or not hasattr(exchange, "hedged_reports_since")):
                 raise ValueError("live bot625_taker requires a guarded stock list excluding SNDK and an explicit position cap")
         self.defs = exchange.get_instruments()
         for m in self.modules:
@@ -2321,6 +2325,8 @@ class FVEngine:
         if self.defs is None:
             self._setup(exchange)
         now = now_ns(exchange)
+        if self.taker_position_cap is not None and Bot625Taker.name in self._mods:
+            self._update_taker_recovery(now)
         if self.option_valuation is not None and not self._option_strategies:
             observer = self.option_valuation
             observer.snapshot(Ctx(exchange, self.defs, observer.inputs, now))
@@ -2383,24 +2389,55 @@ class FVEngine:
         self._maintain_quotes(exchange, quote_ctx, quotes)
         self._slow(now, ctx)
 
+    def _update_taker_recovery(self, now):
+        reports_since = getattr(self._ex, "hedged_reports_since", None)
+        if reports_since is None:
+            return
+        reports = reports_since(self._taker_breaches_seen)
+        if reports:
+            eligible = set(self._mods[Bot625Taker.name].stocks)
+            self._taker_breaches_seen += len(reports)
+            self._taker_pause_until = now + self.hedge_wait_ns
+            self._ex.log_taker_recovery("taker_cooldown",
+                                       f"{len(reports)} notice(s); settlement pause {self.hedge_wait_ns / 1e6:g}ms")
+            for reported in reports:
+                named = reported & eligible
+                newly_quarantined = named - self._taker_quarantined
+                if newly_quarantined:
+                    self._taker_quarantined.update(newly_quarantined)
+                    self._ex.log_taker_recovery("taker_quarantine",
+                                               f"reported stocks: {','.join(sorted(newly_quarantined))}")
+                if not named and not self._taker_unattributed_notice:
+                    self._taker_unattributed_notice = True
+                    self._ex.log_taker_recovery("taker_cap", f"no eligible reported stock; resumed cap {self._resumed_taker_cap()}")
+        elif self._taker_pause_until and now >= self._taker_pause_until:
+            self._taker_pause_until = 0
+            self._ex.log_taker_recovery("taker_resume", f"unquarantined stocks; cap {self._resumed_taker_cap()}")
+
+    def _resumed_taker_cap(self):
+        if self._taker_unattributed_notice:
+            return min(self.taker_position_cap, TAKER_UNATTRIBUTED_CAP)
+        return self.taker_position_cap
+
     def _taker_trial_room(self, inst, side):
         if self.taker_position_cap is None:
             return float("inf")
         sign = 1 if side == "bid" else -1
-        breaches = getattr(self._ex, "hedged_breach_count", 0)
-        if breaches:
-            now = now_ns(self._ex)
-            if breaches != self._taker_breaches_seen:
-                # The notification can arrive before the forced position updates.
-                self._taker_breaches_seen = breaches
-                self._taker_pause_until = now + self.hedge_wait_ns
-            if now < max(self._taker_pause_until, self._taker_ioc_until.get(inst, 0)):
+        now = now_ns(self._ex)
+        self._update_taker_recovery(now)
+        cap = self._resumed_taker_cap()
+        if self._taker_breaches_seen:
+            if now < self._taker_pause_until:
                 return 0
-            pos = self._ex.get_positions().get(inst, 0) * sign
-            outstanding = sum(o.volume for o in self._ex.get_outstanding_orders(inst).values() if o.side == side)
-            return max(0, -pos - outstanding)
+            pos = self._ex.get_positions().get(inst, 0)
+            if inst in self._taker_quarantined or abs(pos) > cap:
+                if now < self._taker_ioc_until.get(inst, 0):
+                    return 0
+                outstanding = sum(o.volume for o in self._ex.get_outstanding_orders(inst).values() if o.side == side)
+                return max(0, -sign * pos - outstanding)
+            return max(0, cap - sign * pos)
         pos = self._positions().get(inst, 0) * sign
-        return max(0, self.taker_position_cap - pos)
+        return max(0, cap - pos)
 
     def _taker_room(self, inst, side, gdelta):
         """Lots a take may add: unlimited here (the position limit applies in _takes) unless inst is in a delta
@@ -2737,7 +2774,7 @@ class FVEngine:
                         # option fills in this pass before spending a shared update on the hedge.
                         self._update_option_hedges(ctx)
                         option_filled = True
-                elif not isinstance(module, StockReversion) or any(self.owed.values()):
+                elif any(self.owed.values()):
                     now = now_ns(exchange)
                     self._send_hedges(exchange, Ctx(exchange, self.defs, self.names, now), now)
             else:
