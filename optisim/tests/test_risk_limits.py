@@ -26,6 +26,7 @@ def test_guard_records_notifications():
     logging.getLogger("optibook").info("%s", MSG)
     x = pd.read_csv(os.path.join(d, "limits.csv"))
     assert list(x.instrument) == ["TSLA", "NVDA"] and g.limit_breaches == 1
+    assert g.hedged_breach_count == 1
     assert x.kind.iloc[0] == "per_underlying_hedged" and abs(x.value.iloc[1] + 100.6596618125) < 1e-9
     assert '"TSLA": 95' in x.positions.iloc[0] and "MU" not in x.positions.iloc[0]
 
@@ -40,6 +41,29 @@ def test_taker_room_includes_etf():
     assert abs(e._taker_room("TSLA", "bid", None) - (85 - v)) < 1e-9
     assert abs(e._taker_room("TSLA", "ask", None) - (85 + v)) < 1e-9
     assert e._taker_room("MU", "bid", None) == float("inf")
+
+
+def test_guarded_taker_caps_positions_and_only_reduces_after_breach():
+    e = FVEngine(modules="bot625_taker", taker_stocks="MU,PLTR", taker_position_cap=50)
+    e._pc = {"MU": 35, "PLTR": -20}
+    now = 1_000_000_000
+    open_orders = {}
+    e._ex = NS(hedged_breach_count=0, sim_time_ns=lambda: now, get_positions=lambda: e._pc,
+               get_outstanding_orders=lambda inst: open_orders.get(inst, {}))
+    assert e.modules[0].stocks_arg == ("MU", "PLTR")
+    assert e._taker_trial_room("MU", "bid") == 15
+    assert e._taker_trial_room("MU", "ask") == 85
+    e._ex.hedged_breach_count = 1
+    assert e._taker_trial_room("MU", "ask") == 0
+    now += e.hedge_wait_ns
+    assert e._taker_trial_room("MU", "bid") == 0
+    assert e._taker_trial_room("MU", "ask") == 35
+    assert e._taker_trial_room("PLTR", "bid") == 20
+    assert e._taker_trial_room("RDDT", "bid") == 0
+    open_orders["MU"] = {1: NS(side="ask", volume=10)}
+    assert e._taker_trial_room("MU", "ask") == 25
+    e._taker_ioc_until["MU"] = now + e.hedge_wait_ns
+    assert e._taker_trial_room("MU", "ask") == 0
 
 
 if __name__ == "__main__":

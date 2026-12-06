@@ -1345,10 +1345,14 @@ class FVEngine:
                  hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None, idx_band=None, skew=None,
                  bandit=False, fixed_level=None, epoch_s=30.0, index_weights=None, log_dir=None,
                  keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0,
-                 drop_duals="ASML_DUAL:8,SAP_DUAL:12", fair_drop_625=True, fair_source="books", risk_cap=85.0):
+                 drop_duals="ASML_DUAL:8,SAP_DUAL:12", fair_drop_625=True, fair_source="books", risk_cap=85.0,
+                 taker_stocks=None, taker_position_cap=None):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
+
+        taker_stocks and taker_position_cap: enable a guarded 625-taker configuration explicitly.
+        On the first hedged-limit notification the taker may reduce its positions without flipping them.
         band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
         is left alone while |delta| <= hi; beyond it, it is hedged back to lo, spread over X / X_DUAL by
         their room. Without a band every residual >= 1 lot is hedged (per-fill hedges + reconciliation).
@@ -1401,6 +1405,13 @@ class FVEngine:
         if isinstance(modules, dict):
             modules = [MODULES[k](**(v or {})) for k, v in modules.items()]
         self.modules = modules
+        self.taker_position_cap = taker_position_cap
+        self.taker_stocks = (tuple(s.strip() for s in taker_stocks.split(",") if s.strip())
+                             if isinstance(taker_stocks, str) else taker_stocks)
+        if self.taker_stocks is not None:
+            for module in self.modules:
+                if module.name == Bot625Taker.name:
+                    module.stocks_arg = self.taker_stocks
         self.max_pos = position_limit
         self.budget = max_actions_per_s
         self.slack = hedge_slack
@@ -1430,11 +1441,19 @@ class FVEngine:
             k, v = item.split(":") if isinstance(item, str) else item
             self.drop_duals[k] = float(v)
         self._taker_sent = deque()           # bot625_taker IOC send times (last 5 s)
+        self._taker_breaches_seen = 0
+        self._taker_pause_until = 0
+        self._taker_ioc_until = {}           # stock -> time to allow its last IOC fill to settle
 
     # ---- bookkeeping ----
     def _setup(self, exchange):
         if not hasattr(exchange, "sim_time_ns") and any(m.name == Bot625Taker.name for m in self.modules):
-            raise ValueError("bot625_taker is disabled live pending a verified per_underlying_hedged weight matrix")
+            allowed = set(Bot625Taker.STOCKS) - {"SNDK"}
+            if (not self.taker_stocks or not set(self.taker_stocks) <= allowed
+                    or not isinstance(self.taker_position_cap, int)
+                    or not 1 <= self.taker_position_cap <= HEDGED_LIMIT
+                    or not hasattr(exchange, "hedged_breach_count")):
+                raise ValueError("live bot625_taker requires a guarded stock list excluding SNDK and an explicit position cap")
         self.defs = exchange.get_instruments()
         for m in self.modules:
             m.setup(self.defs)
@@ -1754,7 +1773,8 @@ class FVEngine:
         ctx.w = lambda iid: self._w(iid, now)
         ctx.fv_bots = self.fair.bots_fair                                       # bot625_taker
         ctx.in_group = lambda iid: iid in self._grp_of
-        ctx.taker_room = lambda iid, side: self._taker_room(iid, side, gdelta)
+        ctx.taker_room = lambda iid, side: min(self._taker_room(iid, side, gdelta),
+                                               self._taker_trial_room(iid, side))
         ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
         ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         self._ctx = ctx
@@ -1764,6 +1784,25 @@ class FVEngine:
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
         self._maintain_quotes(exchange, ctx, [o for o in opps if o.kind == "quote"])
         self._slow(now, ctx)
+
+    def _taker_trial_room(self, inst, side):
+        if self.taker_position_cap is None:
+            return float("inf")
+        sign = 1 if side == "bid" else -1
+        breaches = getattr(self._ex, "hedged_breach_count", 0)
+        if breaches:
+            now = now_ns(self._ex)
+            if breaches != self._taker_breaches_seen:
+                # The notification can arrive before the forced position updates.
+                self._taker_breaches_seen = breaches
+                self._taker_pause_until = now + self.hedge_wait_ns
+            if now < max(self._taker_pause_until, self._taker_ioc_until.get(inst, 0)):
+                return 0
+            pos = self._ex.get_positions().get(inst, 0) * sign
+            outstanding = sum(o.volume for o in self._ex.get_outstanding_orders(inst).values() if o.side == side)
+            return max(0, -pos - outstanding)
+        pos = self._positions().get(inst, 0) * sign
+        return max(0, self.taker_position_cap - pos)
 
     def _taker_room(self, inst, side, gdelta):
         """Lots a take may add: unlimited here (the position limit applies in _takes) unless inst is in a delta
@@ -1976,6 +2015,8 @@ class FVEngine:
                 skip(o, "self_trade")
                 continue
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
+            if o.module == Bot625Taker.name:
+                size = min(size, self._taker_trial_room(o.instrument, o.side))
             if o.instrument == "OB5X_ETF" or _type(self.defs[o.instrument]) == "STOCK":
                 size = self._exposure().room(o.instrument, o.side, size)
             if exit_cap is not None:
@@ -2018,6 +2059,8 @@ class FVEngine:
             if o.module == Bot625Taker.name:
                 self._taker_sent.append(now)
             if r.success:
+                if o.module == Bot625Taker.name and self.taker_position_cap is not None:
+                    self._taker_ioc_until[o.instrument] = now_ns(exchange) + self.hedge_wait_ns
                 self._take_plans[r.order_id] = (o.module, plans, o.group)
                 cb = getattr(mods[o.module], "on_sent", None)
                 if cb is not None:

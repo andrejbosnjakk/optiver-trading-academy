@@ -305,6 +305,10 @@ class SafeExchange:
         burst = sum(1 for t in self._sent if t > now - BURST_MS * 1_000_000)
         return min(cap - len(self._sent), math.ceil(BURST_FRAC * cap) - burst)
 
+    @property
+    def hedged_breach_count(self):
+        return self._g.hedged_breach_count
+
     def count_requests(self, n):
         """Requests sent outside the order API (connect: login + subscriptions)."""
         now = _clock(self._ex)
@@ -430,6 +434,8 @@ class _LimitHandler(logging.Handler):
             t = time.time_ns()
             kinds = re.findall(r"^\[(\w+)\]\s*$", msg, re.M)          # e.g. [per_underlying_hedged]
             kind = ",".join(kinds)
+            if "per_underlying_hedged" in kinds:
+                self.g.hedged_breach_count += 1
             try:
                 pos = {k: v for k, v in self.g.exchange.get_positions().items() if v} if self.g.exchange else {}
             except Exception:
@@ -491,6 +497,7 @@ class Guard:
                             ["time_ns", "time_utc", "kind", "instrument", "limit_name", "limit_value", "value",
                              "positions"])
         self.limit_breaches = 0
+        self.hedged_breach_count = 0
         logging.getLogger("optibook").addHandler(_LimitHandler(self))
         self._seen_posts = deque(maxlen=5000)   # (exchange ns, post): a fresh client after a reconnect may repeat
         self._pnl = None   # opened at the first snapshot, when the instrument list is known
