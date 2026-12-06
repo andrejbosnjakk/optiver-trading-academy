@@ -7,7 +7,7 @@ quoted instrument and bandit floors chosen (epochs.csv), react_us / exch_to_send
 (actions.csv), max requests in any 1 s window and requests per instrument, hedge reversal rate (hedges.csv: share of hedges whose direction is opposite to the
 previous hedge in the same group within --reversal-s seconds), the index makers' offset from the
 stock-based fair over time (engine offsets.csv) with its jumps, and the social media posts (social.csv)
-within --news-window-s of each jump.
+within --news-window-s of each jump; bot625_taker IOCs (taker.csv) and detections by outcome (detections.csv).
 """
 import argparse
 import os
@@ -18,6 +18,25 @@ import pandas as pd
 def read(d, name):
     p = os.path.join(d, name)
     return pd.read_csv(p) if os.path.exists(p) and os.path.getsize(p) > 0 else None
+
+
+def taker(d):
+    """bot625_taker: per stock IOCs / lots / edge / markout / got_zero (taker.csv), detections by outcome
+    (detections.csv: sent, or why not: log_only, cooldown, group, budget, limit, self_trade, refused)."""
+    t, det = read(d, "taker.csv"), read(d, "detections.csv")
+    if det is not None and len(det):
+        det["outcome"] = det.outcome.str.split(" ").str[0]
+        mins = max((det.time_ns.max() - det.time_ns.min()) / 6e10, 1e-9)
+        print(f"\nbot625_taker detections ({mins:.1f} min), by outcome:")
+        out = det.pivot_table(index="stock", columns="outcome", values="time_ns", aggfunc="count").fillna(0).astype(int)
+        out["per_min"] = (out.sum(axis=1) / mins).round(1)
+        print(out.to_string())
+    if t is not None and len(t):
+        g = t.groupby("stock")
+        print("\nbot625_taker IOCs:")
+        print(pd.DataFrame({"iocs": g.size(), "lots": g.filled.sum(), "edge": g.edge.sum().round(1),
+                            "edge_per_lot": (g.edge.sum() / g.filled.sum()).round(4), "markout": g.markout.sum().round(1),
+                            "got_zero": g.got_zero.mean().round(3)}).to_string())
 
 
 def main(argv=None):
@@ -97,6 +116,7 @@ def main(argv=None):
             rev = (x.dir != prev_dir) & prev_dir.notna() & (x.time_ns - prev_t <= a.reversal_s * 1e9)
             print(f"  {grp or '-'}: {len(x)} hedges, {x.volume.sum()} lots, reversal rate {100 * rev.mean():.1f}%")
 
+    taker(d)
     offsets(d, a.jump, a.jump_window_min, a.news_window_s)
 
 

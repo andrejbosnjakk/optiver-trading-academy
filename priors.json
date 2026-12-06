@@ -1,5 +1,139 @@
 {
  "stocks": {
+  "source": "optisim/experiments/stock_iocs.py (bots mode): floor from comp2, enabled only if it pays on comp2 and comp3; fair = mean of the non-625 bots, markouts vs that fair, all IOC classes + crossing limit orders",
+  "skip_if_mo2s_90_above": 0.03,
+  "ASML": {
+   "floor": 0.1,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 3232.2,
+    "0.05": 8555.2,
+    "0.10": 10318.6,
+    "0.15": 5277.8
+   },
+   "mo2s_90": 0.0085,
+   "mo2s_20": 0.0023,
+   "enabled_comp3": true
+  },
+  "SAP": {
+   "floor": 0.1,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 2694.9,
+    "0.05": 11866.9,
+    "0.10": 14855.4,
+    "0.15": 8918.0
+   },
+   "mo2s_90": -0.0037,
+   "mo2s_20": 0.0024,
+   "enabled_comp3": true
+  },
+  "AAPL": {
+   "floor": 0.1,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 2506.1,
+    "0.05": 3580.1,
+    "0.10": 4604.5,
+    "0.15": 3673.8
+   },
+   "mo2s_90": 0.021,
+   "mo2s_20": 0.0014,
+   "enabled_comp3": true
+  },
+  "NVDA": {
+   "floor": 0.1,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 3152.2,
+    "0.05": 28121.9,
+    "0.10": 49665.3,
+    "0.15": 41977.4
+   },
+   "mo2s_90": 0.0059,
+   "mo2s_20": 0.0019,
+   "enabled_comp3": true
+  },
+  "TSLA": {
+   "floor": 0.15,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 19062.6,
+    "0.05": 69495.5,
+    "0.10": 117801.2,
+    "0.15": 130257.0
+   },
+   "mo2s_90": 0.0057,
+   "mo2s_20": 0.0004,
+   "enabled_comp3": true
+  },
+  "MU": {
+   "floor": 0.15,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 8111.5,
+    "0.05": 50686.7,
+    "0.10": 93718.6,
+    "0.15": 95705.2
+   },
+   "mo2s_90": 0.0031,
+   "mo2s_20": 0.0009,
+   "enabled_comp3": true
+  },
+  "PLTR": {
+   "floor": 0.1,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 6398.3,
+    "0.05": 46132.3,
+    "0.10": 84046.4,
+    "0.15": 81222.0
+   },
+   "mo2s_90": 0.0008,
+   "mo2s_20": 0.0008,
+   "enabled_comp3": true
+  },
+  "RDDT": {
+   "floor": 0.1,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 5149.5,
+    "0.05": 45519.5,
+    "0.10": 84715.1,
+    "0.15": 81961.9
+   },
+   "mo2s_90": 0.002,
+   "mo2s_20": 0.0005,
+   "enabled_comp3": true
+  },
+  "SNDK": {
+   "floor": 0.15,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 6545.0,
+    "0.05": 47786.1,
+    "0.10": 88733.1,
+    "0.15": 90508.5
+   },
+   "mo2s_90": 0.0029,
+   "mo2s_20": 0.0016,
+   "enabled_comp3": true
+  },
+  "UBER": {
+   "floor": 0.15,
+   "enabled": true,
+   "value_per_h": {
+    "0.02": 8712.7,
+    "0.05": 53251.8,
+    "0.10": 99656.0,
+    "0.15": 103658.8
+   },
+   "mo2s_90": 0.007,
+   "mo2s_20": 0.002,
+   "enabled_comp3": true
+  }
+ },
+ "stocks_vs_mid": {
   "source": "optisim/experiments/stock_iocs.py: floor from comp2, enabled only if it pays on comp2 and comp3",
   "skip_if_mo2s_90_above": 0.03,
   "ASML": {

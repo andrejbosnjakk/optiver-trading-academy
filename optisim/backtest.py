@@ -61,19 +61,22 @@ def load_strategy(spec, **kwargs):
 
 
 def run_backtest(strategy, run_name, start=None, end=None, instruments=None, tick_ms=100, latency_ms=5.0,
-                 data_dir=DEFAULT_DATA_DIR, runs_dir=RUNS_DIR, events=None, verbose=True, log_ms=None):
+                 data_dir=DEFAULT_DATA_DIR, runs_dir=RUNS_DIR, events=None, verbose=True, log_ms=None,
+                 order_feed=False, exchange=None):
     """Run 'strategy' over [start, end]. Returns (exchange, summary dict).
 
     'events' may be passed in (from load_events) to reuse loaded data across runs.
     data_dir: a path or a dataset name (lean, dump, fut, combined).
     log_ms: interval of the ticks/pnl log (default: every tick).
+    order_feed: give the strategy the per-order feed (the live client does not: see SimExchange).
+    exchange: a SimExchange already warmed up to just before 'start' (e.g. a copy shared by several runs).
     """
     wall0 = time.perf_counter()
     end_ns = to_ns(end)
     if events is None:
         events = load_events(data_dir, instruments, end_ns)
     load_s = time.perf_counter() - wall0
-    ex = SimExchange(events, latency_ms=latency_ms)
+    ex = exchange if exchange is not None else SimExchange(events, latency_ms=latency_ms, order_feed=order_feed)
     start_ns = to_ns(start) if start is not None else int(events["ts"][0])
     end_ns = end_ns if end_ns is not None else int(events["ts"][-1])
     tick_ns = int(round(tick_ms * 1e6))
@@ -87,7 +90,8 @@ def run_backtest(strategy, run_name, start=None, end=None, instruments=None, tic
 
     # warm-up: build the book from the start of the data up to 'start'
     w0 = time.perf_counter()
-    ex._advance_to(start_ns - 1)
+    if exchange is None:
+        ex._advance_to(start_ns - 1)
     warm_events, warm_s = ex.events_processed, time.perf_counter() - w0
 
     r0 = time.perf_counter()

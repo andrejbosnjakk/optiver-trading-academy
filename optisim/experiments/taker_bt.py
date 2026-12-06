@@ -1,8 +1,8 @@
-"""comp3/: taker backtest on stale maker quotes (event driven; the tick-grid backtester is too coarse for ~40 ms
+"""comp2 / comp3: taker backtest on stale maker quotes (event driven; the tick-grid backtester is too coarse for ~40 ms
 opportunities).
 
 fair(stock) = mean of the pair mids (latest new limit bid / ask) of the maker bots other than the 625-lot one
-(standalone stocks: 200 / 300 lots; TSLA, NVDA: 200 / 500). ioc_features.py: the 90+ IOC flow hits the 625 bot's
+(standalone stocks: 200 / 300 lots; TSLA, NVDA, AAPL, ASML, SAP: 200 / 500). ioc_features.py: the 90+ IOC flow hits the 625 bot's
 quotes, 0.12 better than this fair, and this fair does not move the taker's way afterwards (-0.002 over 2 s).
 
 Per configuration (latency L, edge X), all run in one pass over the merged feed of the 7 stocks:
@@ -29,9 +29,9 @@ import pandas as pd
 from optisim.book import Book
 from optisim.data import BID, ASK
 
-TARGET = ["MU", "PLTR", "RDDT", "SNDK", "UBER", "TSLA", "NVDA"]
+TARGET = ["MU", "PLTR", "RDDT", "SNDK", "UBER", "TSLA", "NVDA", "AAPL", "ASML", "SAP"]
 FAIR_BOTS = {s: (200, 300) for s in ["MU", "PLTR", "RDDT", "SNDK", "UBER"]}
-FAIR_BOTS.update({s: (200, 500) for s in ["TSLA", "NVDA"]})
+FAIR_BOTS.update({s: (200, 500) for s in ["TSLA", "NVDA", "AAPL", "ASML", "SAP"]})
 LATENCIES_MS = (2, 5)
 EDGES = (0.03, 0.05, 0.08)
 MAX_LOTS = 95
@@ -43,7 +43,7 @@ class Cfg:
     def __init__(self, lat_ms, x):
         self.lat, self.x = int(lat_ms * 1e6), x
         self.pos = {s: 0 for s in TARGET}
-        self.cash = 0.0
+        self.cash = {s: 0.0 for s in TARGET}
         self.taken = {}                       # historical order id -> lots we took from it
         self.inflight = {}                    # stock -> pending IOC dict
         self.sent = deque()
@@ -98,7 +98,7 @@ def main(data="comp3", latencies=None):
                 got += q
                 sg = 1 if p["side"] == "buy" else -1
                 c.pos[s] += sg * q
-                c.cash -= sg * q * tick / 100
+                c.cash[s] -= sg * q * tick / 100
                 c.fills.append((arr, s, sg, tick / 100, q, p["fair"], p["t"]))
             if got:
                 c.n["filled"] += 1
@@ -167,11 +167,14 @@ def main(data="comp3", latencies=None):
         j = np.searchsorted(ts, q, side="right") - 1
         return np.where(j >= 0, v[np.clip(j, 0, None)], np.nan)
 
-    rows, allf = [], []
+    rows, allf, stock_rows = [], [], []
     for c in cfgs:
         f = pd.DataFrame(c.fills, columns=["t", "stock", "sgn", "px", "lots", "fair_trig", "t_trig"])
-        mark = sum(c.pos[s] * fair_at(s, np.array([t_end]))[0] for s in TARGET)
-        pnl = c.cash + mark
+        per = {s: c.cash[s] + c.pos[s] * fair_at(s, np.array([t_end]))[0] for s in TARGET}
+        pnl = sum(per.values())
+        for s in TARGET:
+            stock_rows.append(dict(latency_ms=c.lat / 1e6, X=c.x, stock=s, pnl_per_h=per[s] / hours,
+                                   lots_per_h=f.lots[f.stock == s].sum() / hours))
         edge = (f.sgn * (f.fair_trig - f.px) * f.lots).sum() if len(f) else 0.0
         mo2 = []
         for s, g in f.groupby("stock"):
@@ -187,11 +190,12 @@ def main(data="comp3", latencies=None):
         allf.append(f.assign(latency_ms=c.lat / 1e6, X=c.x))
     r = pd.DataFrame(rows)
     r.to_csv(f"{out}/summary.csv", index=False)
+    ps = pd.DataFrame(stock_rows)
+    ps.to_csv(f"{out}/per_stock.csv", index=False)
     pd.concat(allf).to_parquet(f"{out}/fills.parquet")
     pd.set_option("display.width", 250)
     print(r.drop(columns="end_pos").round(4).to_string(index=False))
-    for c in cfgs:
-        print(c.lat / 1e6, c.x, "end pos", c.pos)
+    print(ps.pivot_table(index="stock", columns=["latency_ms", "X"], values="pnl_per_h").round(0).to_string())
 
 
 if __name__ == "__main__":

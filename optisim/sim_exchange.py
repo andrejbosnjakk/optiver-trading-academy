@@ -98,8 +98,19 @@ class _OrderFeed:
         return out
 
 
+class _NoOrderFeed:
+    """What the live client gives: optibook's Exchange subscribes its InfoClient to price books only
+    (book_update_type=["price"]), so poll_new_orders is always empty (logs8, 6 Dec)."""
+
+    def poll_new_orders(self, instrument_id):
+        return []
+
+
 class SimExchange:
-    def __init__(self, events, latency_ms=5.0, max_nr_trade_history=100, instrument_defs=None, option_vol=0.3):
+    def __init__(self, events, latency_ms=5.0, max_nr_trade_history=100, instrument_defs=None, option_vol=0.3,
+                 order_feed=False):
+        """order_feed: expose the public per-order feed (_i.poll_new_orders) like an order-subscribed client.
+        False (default) = what the live Exchange gives: aggregated price books and trade ticks only."""
         self.instruments = list(events["instruments"])
         self.defs = instrument_defs or definitions(self.instruments)
         self.option_vol = option_vol   # only used to give naked option positions a delta (penalty)
@@ -136,7 +147,7 @@ class SimExchange:
         self._ltp = [None] * n_inst
         self._last_mid = [None] * n_inst
         self._action_times = deque()
-        self._i = _OrderFeed(self)   # like optibook's exchange._i: poll_new_orders(instrument_id)
+        self._i = _OrderFeed(self) if order_feed else _NoOrderFeed()   # like optibook's exchange._i
 
         # delta is netted per instrument_group (X, X_DUAL, X futures and X options share one delta)
         group_name = [self.defs[n].instrument_group or n for n in self.instruments]

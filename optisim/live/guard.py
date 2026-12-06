@@ -20,12 +20,13 @@ get_last_price_book, poll_new_trades, get_instruments and the social feed read l
 A call that fails because we are disconnected is refused the same way instead of raising.
 
 Kill switch: when pnl (marked at mid; with loss_avg_s > 0 its average over the last loss_avg_s seconds,
-peak included, so a jump in one mid cannot trigger it) falls more than max_loss below its peak, when we
+peak included, so a jump in one mid cannot trigger it) falls more than max_loss below its peak, when the
+realised pnl since the guard started (max_realised_loss; average cost per instrument over our own fills, a
+position held at start costed at its mid then; mid moves on open positions do not count) is below
+-max_realised_loss, when we
 have been disconnected max_disconnects times, when the strategy raises, or when duration_s has passed, the
-guard stops calling the strategy, cancels all orders, closes every group imbalance
-(X + X_DUAL + futures on X * exp(0.03 tau)) with IOCs in X or X_DUAL, and the OB5X group
-(ETF * multiplier + index futures * exp(0.03 tau)) with IOCs in the index future with most room, and sets
-.stopped. Shutdown actions obey the same rate limit, so they may take a few loops; it gives up after
+guard stops calling the strategy, deletes all orders (no flattening: positions stay, valued at mid) and
+sets .stopped. The deletes obey the same rate limit, so they may take a few loops; it gives up after
 shutdown_timeout_s.
 
 Speed (live): the runner wakes the guard on every info-feed message (EventFeed), and the strategy can
@@ -409,8 +410,8 @@ class SafeExchange:
 
 class Guard:
     def __init__(self, strategy, max_pos=30, max_loss=500.0, max_disconnects=2, max_actions_per_s=20,
-                 log_dir="logs", pnl_every_s=1.0, hedge_slack=0.02, duration_s=None, shutdown_timeout_s=10.0,
-                 exchange_factory=None, check_every_ms=100, loss_avg_s=0.0):
+                 log_dir="logs", pnl_every_s=1.0, duration_s=None, shutdown_timeout_s=10.0,
+                 exchange_factory=None, check_every_ms=100, loss_avg_s=0.0, max_realised_loss=None):
         """exchange_factory: callable returning a new, unconnected Exchange. If given, every reconnect
         uses a fresh client (a dropped client can keep stale state); if None, the same one reconnects."""
         self.strategy = strategy
@@ -424,6 +425,9 @@ class Guard:
         self._reconnect_wait_s = 1.0
         self.max_pos = max_pos
         self.max_loss = max_loss
+        self.max_realised_loss = max_realised_loss
+        self.realised = 0.0
+        self._book = None                # instrument -> [position, average cost] (realised pnl accounting)
         self._defs = None                # instrument definitions (price change limits), fetched once
         self.loss_avg_ns = int(loss_avg_s * 1e9)
         self._pnl_win = deque()          # (ns, pnl) over the last loss_avg_s
@@ -431,7 +435,6 @@ class Guard:
         self.max_disconnects = max_disconnects
         self.max_actions_per_s = max_actions_per_s
         self.pnl_every_ns = int(pnl_every_s * 1e9)
-        self.slack = hedge_slack
         self.duration_ns = int(duration_s * 1e9) if duration_s else None
         self.shutdown_timeout_ns = int(shutdown_timeout_s * 1e9)
 
@@ -506,9 +509,36 @@ class Guard:
                 if tr.trade_id in seen:
                     continue
                 seen.append(tr.trade_id)
+                self._realise(ex, inst, tr.volume if tr.side == "bid" else -tr.volume, tr.price)
                 ns = int(tr.timestamp.timestamp() * 1e9)
                 self._fills.write([ns, _utc(ns), tr.instrument_id, tr.side, tr.price, tr.volume, tr.order_id,
                                    tr.trade_id])
+
+    def _realise(self, ex, inst, q, px):
+        """Average-cost accounting of one own fill (q > 0 bought); adds closed lots' pnl to self.realised."""
+        if self._book is None:
+            self._book = {}
+        pos, avg = self._book.get(inst, [0, 0.0])
+        if avg is None:                          # held at start without a mid: cost it at this fill
+            avg = px
+        if pos == 0 or (pos > 0) == (q > 0):
+            n = pos + q
+            avg = (avg * abs(pos) + px * abs(q)) / abs(n)
+        else:
+            closed = min(abs(q), abs(pos))
+            self.realised += closed * (px - avg) * (1 if pos > 0 else -1)
+            n = pos + q
+            if n != 0 and (n > 0) != (pos > 0):      # flipped: the rest opens at px
+                avg = px
+        self._book[inst] = [n, avg if n else 0.0]
+
+    def _rebase_book(self, ex):
+        """Positions as they are now, costed at mid (start, or after a reconnect); realised pnl so far is kept."""
+        try:
+            mids = self._mids(ex)
+            self._book = {i: [v, mids.get(i)] for i, v in ex.get_positions().items() if v}
+        except Exception:                        # bookkeeping must never stop trading
+            self._book = {}
 
     def _log_social(self, ex):
         poll = getattr(ex, "poll_new_social_media_feeds", None)
@@ -557,13 +587,15 @@ class Guard:
             insts = sorted(pc)
             if self._pnl is None:
                 self._pnl = _Csv(os.path.join(self.log_dir, "pnl.csv"),
-                                 ["time_ns", "time_utc", "pnl_mid", "pnl_last_traded", "peak_pnl", "cash", "pnl_avg"]
-                                 + [f"pos_{i}" for i in insts])
+                                 ["time_ns", "time_utc", "pnl_mid", "pnl_last_traded", "peak_pnl", "cash", "pnl_avg",
+                                  "realised"] + [f"pos_{i}" for i in insts])
             ltp = ex.get_pnl()
             self._pnl.write([now, _utc(now), round(pnl, 4), None if ltp is None else round(ltp, 4),
                              round(self.peak_pnl, 4), round(sum(v["cash"] for v in pc.values()), 4),
-                             None if self.avg_pnl is None else round(self.avg_pnl, 4)]
+                             None if self.avg_pnl is None else round(self.avg_pnl, 4), round(self.realised, 4)]
                             + [pc[i]["volume"] for i in insts])
+        if self.max_realised_loss is not None and self.realised < -self.max_realised_loss:
+            self._kill(ex, f"realised pnl {self.realised:.2f} since start is below -{self.max_realised_loss}")
         if judged < self.peak_pnl - self.max_loss:
             what = f"{self.loss_avg_ns / 1e9:.0f} s average pnl" if self.loss_avg_ns > 0 else "pnl"
             self._kill(ex, f"{what} {judged:.2f} is more than {self.max_loss} below peak {self.peak_pnl:.2f}")
@@ -591,6 +623,7 @@ class Guard:
             self.safe = SafeExchange(exchange, self)
             self._start_ns = _clock(exchange)
             self._event(exchange, "start", type(self.strategy).__name__)
+            self._rebase_book(exchange)
         exchange = self.exchange = self.exchange or exchange
         ex = self.safe
         self._check_connection(exchange)
@@ -654,6 +687,7 @@ class Guard:
         # an empty account (pnl 0), which the loss check read as a 264k drop. Rebase the peak and the average.
         self.peak_pnl, self.avg_pnl = None, None
         self._pnl_win.clear()
+        self._rebase_book(new)           # realised pnl is kept (round start); positions re-costed at mid
         self._event(new, "pnl_rebased", f"positions after reconnect: {sum(1 for v in new.get_positions().values() if v)} non-zero")
         if hasattr(self.strategy, "on_reconnect"):
             self.strategy.on_reconnect(new)
@@ -664,82 +698,15 @@ class Guard:
         self._event(new, "reconnected", "fresh client" if new is not old else "same client")
         return new
 
-    def _pairs(self, ex):
-        insts = set(ex.get_positions())
-        return [(i[:-5], i) for i in insts if i.endswith("_DUAL") and i[:-5] in insts]
-
-    def _group_imbalance(self, ex, orig, dual):
-        """Delta of X + X_DUAL + the futures on X (delta exp(0.03 * tau) per lot)."""
-        pos = ex.get_positions()
-        imb = pos.get(orig, 0) + pos.get(dual, 0)
-        defs = ex.get_instruments()
-        now_s = _clock(ex) / 1e9
-        for n, d in defs.items():
-            t = getattr(d.instrument_type, "name", d.instrument_type)
-            if t == "STOCK_FUTURE" and d.base_instrument_id == orig and pos.get(n, 0):
-                exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
-                imb += pos[n] * math.exp(0.03 * (exp.timestamp() - now_s) / (365 * 86400))
-        return int(round(imb))
-
-    def _close_index_group(self, exchange):
-        """OB5X group: delta = ETF * multiplier + index futures * exp(0.03 tau); closed with an IOC in the
-        index future with most room, one tick through the best price. Returns True if an order was sent."""
-        pos = exchange.get_positions()
-        if not any(pos.values()):
-            return False
-        defs = exchange.get_instruments()
-        now_s = _clock(exchange) / 1e9
-        delta, futs = 0.0, {}
-        for n, d in defs.items():
-            t = getattr(d.instrument_type, "name", d.instrument_type)
-            if t == "INDEX_TRACKING_ETF":
-                delta += pos.get(n, 0) * d.etf_multiplier
-            elif t == "INDEX_FUTURE":
-                exp = d.expiry if d.expiry.tzinfo else d.expiry.replace(tzinfo=timezone.utc)
-                futs[n] = math.exp(0.03 * (exp.timestamp() - now_s) / (365 * 86400))
-                delta += pos.get(n, 0) * futs[n]
-        if not futs or abs(delta) < 1:
-            return False
-        side = "ask" if delta > 0 else "bid"
-        room = {f: self.max_pos + pos.get(f, 0) if side == "ask" else self.max_pos - pos.get(f, 0) for f in futs}
-        f = max(room, key=room.get)
-        vol = min(int(round(abs(delta) / futs[f])), room[f])
-        book = exchange.get_last_price_book(f)
-        lv = (book.bids if side == "ask" else book.asks) if book else None
-        if not lv or vol <= 0:
-            return False
-        tick = defs[f].tick_size
-        px = lv[0].price - tick if side == "ask" else lv[0].price + tick
-        self.safe.insert_order(f, price=round(px, 2), volume=vol, side=side, order_type="ioc")
-        return True
-
     def _shutdown_step(self, exchange):
-        """Cancel all orders, then close pair imbalances in X. Called every loop until done."""
-        ex = self.safe
+        """On stop: delete all orders, no flattening, exit (positions are valued at mid anyway; closing them
+        pays the spread, and closing group imbalances pushed ASML / ASML_DUAL to -100). Called every loop until
+        no order is left (deletes obey the rate limit) or shutdown_timeout_s has passed."""
         busy = False
         for inst in exchange.get_positions():
             if exchange.get_outstanding_orders(inst):
                 busy = True
-                ex.delete_orders(inst)
-        if not busy:
-            for orig, dual in self._pairs(exchange):
-                imb = self._group_imbalance(exchange, orig, dual)
-                if imb == 0:
-                    continue
-                busy = True
-                side = "ask" if imb > 0 else "bid"
-                pos = exchange.get_positions()
-                # close in whichever of X / X_DUAL has more room on that side, at most up to max_pos
-                room = {h: self.max_pos + pos.get(h, 0) if side == "ask" else self.max_pos - pos.get(h, 0)
-                        for h in (orig, dual)}
-                h = max(room, key=room.get)
-                vol = min(abs(imb), room[h])
-                book = exchange.get_last_price_book(h)
-                lv = (book.bids if side == "ask" else book.asks) if book else None
-                if lv and vol > 0:
-                    px = lv[0].price - self.slack if side == "ask" else lv[0].price + self.slack
-                    ex.insert_order(h, price=round(px, 2), volume=vol, side=side, order_type="ioc")
-            busy = self._close_index_group(exchange) or busy
+                self.safe.delete_orders(inst)
         timed_out = _clock(exchange) - self._kill_started_ns > self.shutdown_timeout_ns
         if not busy or timed_out:
             self._log_fills(exchange)

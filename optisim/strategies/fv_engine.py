@@ -23,6 +23,7 @@ Standalone file (no optisim imports): runs unchanged in the sim and live (behind
 """
 import math
 import statistics
+import sys
 import time
 from collections import deque, defaultdict
 from dataclasses import dataclass, field
@@ -423,19 +424,111 @@ class SmallMM(Module):
 # Fair value from the bots' quote pairs
 # =========================================================================================
 BOT_SIZES = {s: (500, 625, 200) for s in ("ASML", "AAPL", "NVDA", "SAP", "TSLA")}   # limit-order bot sizes
+BOT_SIZES.update({s: (200, 625, 300) for s in ("MU", "PLTR", "RDDT", "SNDK", "UBER")})   # comp2 / comp3
+NOISY_BOT = 625     # its quotes sit ~0.1 off the other bots' fair and revert (experiments/ioc_features.py, comp3)
                                                     # per stock (comp exchange 27 Nov, comp2 3 Dec)
 
 
+class BookBots:
+    """The near-fair bots' latest quote prices per stock, from what the live client gives: aggregated price levels
+    and public trade ticks (optibook's Exchange subscribes to price books only; poll_new_orders is always empty).
+
+    Per update (one stock, its book and the trade ticks since the last update): every level whose volume rose
+    gets a resting rise r. A new order of size v that swept part of the other side rests as r = v - traded, so the
+    level's original size is r or r + (volume of the ticks whose aggressor was that side), plus, when several events
+    coalesce into one update, the lots others took from that level since. Classified:
+      r or r + traded in near sizes -> that bot now quotes this side at this price (two near sizes at once:
+      their sum); r + traded == noisy (625) -> the noisy bot rested there (logged as 'src', never used for fair).
+    Anything else (other teams' orders, IOC fills, partial fills, cancels) leaves the bot prices alone, so a near
+    bot swept away by a 625 arrival keeps its last price, like the order-level fair did.
+    A near bot's new quote that is filled in full on arrival (it requoted into an off-fair order) never shows as a
+    level; the ticks show it (aggressor volume == its size, 99.9% on comp3) but not its price (worst trade price
+    or other side +- width: 0.05-0.10 off), so its last visible price stays. This is the only gap to the
+    order-level fair (comp3 recorded books: |error| p90 0.025, > 0.02 in 19% of updates); dropping that side
+    instead (fair from the other bot) is worse (p90 0.0475, recall 86%).
+    Cold start: per side and near size, the level nearest the inside whose volume equals that size.
+    comp3 validation vs the order-level fair: experiments/agg_detect.py."""
+
+    def __init__(self, near, noisy=NOISY_BOT):
+        self.near = {s: tuple(v) for s, v in near.items()}    # stock -> near-fair bot sizes
+        self.noisy = noisy
+        self.prev = {}        # stock -> ({price: volume} bids, {price: volume} asks)
+        self.px = {}          # (stock, size, side) -> price
+        self.noisy_at = {}    # (stock, side, price) -> ns the noisy bot's order last rested there
+        self.rise_ns = {}     # (stock, side, price) -> ns of the level's last volume rise (quote age)
+
+    def update(self, stock, book, ticks, now):
+        cur = ({round(lv.price, 6): lv.volume for lv in book.bids},       # raw floats live (e.g. 35.910000000000004)
+               {round(lv.price, 6): lv.volume for lv in book.asks}) if book is not None else ({}, {})
+        prev = self.prev.get(stock)
+        self.prev[stock] = cur
+        sizes = self.near[stock]
+        if prev is None:
+            for k, side in enumerate(("bid", "ask")):
+                levels = sorted(cur[k], reverse=(side == "bid"))
+                for v in sizes:
+                    p = next((p for p in levels if cur[k][p] == v), None)
+                    if p is not None:
+                        self.px[(stock, v, side)] = p
+                for p in levels:
+                    self.rise_ns[(stock, side, p)] = now
+            return
+        traded = {"bid": 0, "ask": 0}
+        passive = {}                                    # (resting side, price) -> lots taken from that level
+        for t in ticks:
+            if t.aggressor_side in traded:
+                traded[t.aggressor_side] += t.volume
+                k = ("ask" if t.aggressor_side == "bid" else "bid", round(t.price, 6))
+                passive[k] = passive.get(k, 0) + t.volume
+        for k, side in enumerate(("bid", "ask")):
+            c, p0 = cur[k], prev[k]
+            for p in [p for p in p0 if p not in c]:
+                self.rise_ns.pop((stock, side, p), None)
+                self.noisy_at.pop((stock, side, p), None)
+            tr = traded[side]
+            for p, v in c.items():
+                r = v - p0.get(p, 0)
+                if r <= 0:
+                    continue
+                self.rise_ns[(stock, side, p)] = now
+                pf = passive.get((side, p), 0)       # coalesced updates: the new order was partly hit already
+                cands = {r, r + tr, r + pf, r + tr + pf}
+                hit = [s for s in sizes if s in cands]
+                if not hit and len(sizes) == 2 and r == sizes[0] + sizes[1]:
+                    hit = list(sizes)
+                for s in hit:
+                    self.px[(stock, s, side)] = p
+                if not hit and self.noisy in cands:
+                    self.noisy_at[(stock, side, p)] = now
+
+    def fair(self, stock):
+        """Mean of the near bots' pair mids (None until one bot's bid and ask are both known)."""
+        mids = [(self.px[(stock, v, "bid")] + self.px[(stock, v, "ask")]) / 2 for v in self.near.get(stock, ())
+                if (stock, v, "bid") in self.px and (stock, v, "ask") in self.px]
+        return sum(mids) / len(mids) if mids else None
+
+    def age_ms(self, stock, side, price, now):
+        t = self.rise_ns.get((stock, side, round(price, 6)))
+        return None if t is None else (now - t) / 1e6
+
+    def src(self, stock, side, price):
+        """'625' if the noisy bot's order was seen resting at this level, else 'other'."""
+        return "625" if (stock, side, round(price, 6)) in self.noisy_at else "other"
+
+
 class FairValue:
-    """fair(X) = median of the latest bid/ask pair mids of X's limit-order bots, recognised by size in the
-    public per-order feed (exchange._i.poll_new_orders, live and in the sim); the book mid otherwise.
+    """fair(X) = mean of the latest bid/ask pair mids of X's limit-order bots other than the 625-lot one.
+    source='books' (default; all the live client gives): the near bots' prices are inferred from the aggregated
+    book and trade ticks (BookBots). source='orders': recognised by size in the public per-order feed
+    (exchange._i.poll_new_orders: empty live, the sim gives it only with order_feed=True), and drop_625=False
+    takes the median of all bots. The book mid until the bots are known.
     X_DUAL -> fair(X); futures on X -> fair(X) * exp(r * tau).
     OB5X: index X = sum(w_i * fair(S_i)) (w = weight / divisor); ETF -> cash + mult * X; index future -> X * exp(r tau).
     Comp 27 Nov: predicts the fair 5 s ahead better than the bots' BBO mid (mean error 0.061 vs 0.071).
     Comp2: the ETF / OB5X futures makers quote around this X plus their own mean-reverting noise
     (ETF: sd 0.14, autocorrelation 0.6 at 10 s, 0.14 at 60 s)."""
 
-    def __init__(self, sizes=None, idx_offset_hl=None, idx_inv_skew=None):
+    def __init__(self, sizes=None, idx_offset_hl=None, idx_inv_skew=None, drop_625=True, source="books"):
         """idx_offset_hl: half-life (s) of an EWMA of (index makers' pair mid - stock-based fair), added to the
         ETF / index future quoting fair (__call__ with quote=True): None = stock-based only; 0 = the makers' pair mid.
         Comp2: the ETF offset is a constant ~-0.09 plus noise that decorrelates in ~20 s; the futures' offset
@@ -446,6 +539,10 @@ class FairValue:
         inventory ends up in the EWMA. Comp2 (fit before 10:00): -0.067 / -0.046 per 100 lots; the makers'
         offset 5 s ahead is predicted 13% better after 10:00 (mean error 0.138 -> 0.120). None = off.
         (No such relationship in the ASML futures: R^2 ~0.1, unstable signs.)"""
+        self.drop_625 = drop_625     # stock fair = bots_fair (mean of the non-625 bots), else the median of all bots
+        self.source = source
+        self.bb = None               # BookBots (source='books'), built in setup
+        self._seen_book = {}         # stock -> the last book object fed to BookBots
         self.inv_skew = None if idx_inv_skew is None else tuple(idx_inv_skew)
         self.maker_inv = defaultdict(float)   # index future -> makers' signed fills since we started
         self._mk = {}                         # maker order id -> (instrument, side, remaining)
@@ -455,11 +552,18 @@ class FairValue:
         self._cache = {}    # per pass: stock -> fair, INDEX -> X
         self.offset_hl = idx_offset_hl
         self.off = {}       # index instrument -> (offset, last update ns)
+        self.track_ages = set()
+        self.resting = {}   # stock -> {order id: (first seen ns, side, price)} of resting limit orders (quote ages)
 
-    def setup(self, defs, stocks, weights=None):
+    def setup(self, defs, stocks, weights=None, ages=()):
         """stocks: the stocks whose fair is needed (only their feeds are polled).
-        weights: raw OB5X weights (as get_instruments gives them, e.g. ASML 933.3) overriding defs."""
+        weights: raw OB5X weights (as get_instruments gives them, e.g. ASML 933.3) overriding defs.
+        ages: stocks whose resting limit orders are tracked (quote_age_ms)."""
         self.sizes = {s: v for s, v in self.sizes.items() if s in stocks}
+        if self.source == "books":
+            self.bb = BookBots({s: tuple(v for v in sz if v != NOISY_BOT) for s, sz in self.sizes.items()})
+        self.track_ages = set(ages) & set(self.sizes)
+        self.resting = {s: {} for s in self.track_ages}
         if self.offset_hl is not None and INDEX in stocks:   # index makers: ETF 500/750, futures 100/150
             for n, d in defs.items():
                 if _type(d) == "INDEX_TRACKING_ETF":
@@ -473,14 +577,30 @@ class FairValue:
         etf = next((d for d in defs.values() if _type(d) == "INDEX_TRACKING_ETF"), None)
         self.cash, self.mult = (etf.etf_cash_comp, etf.etf_multiplier) if etf else (0.0, 1.0)
 
-    def update(self, exchange):
+    def update(self, exchange, now=None):
         self._cache = {}
+        if self.bb is not None:
+            for x in self.bb.near:
+                ticks = exchange.poll_new_trade_ticks(x)
+                book = exchange.get_last_price_book(x)
+                if book is not self._seen_book.get(x) or ticks:
+                    self._seen_book[x] = book
+                    self.bb.update(x, book, ticks, now if now is not None else time.time_ns())
+            return
         feed = getattr(exchange, "_i", None)
         if feed is None or not hasattr(feed, "poll_new_orders"):
             return
         for x, sizes in self.sizes.items():
             track = self.inv_skew is not None and sizes == (100, 150)     # index futures makers
+            rest = self.resting.get(x)
             for o in feed.poll_new_orders(x):
+                if rest is not None and o.order_type == "limit":
+                    if o.action == "new" and o.volume > 0:
+                        ts = getattr(o, "timestamp", None)
+                        rest[o.order_id] = (int(ts.timestamp() * 1e9) if ts is not None else time.time_ns(),
+                                            o.side, o.price)
+                    elif o.action in ("fill", "cancelled") or o.volume <= 0:
+                        rest.pop(o.order_id, None)
                 if o.action == "new" and o.order_type == "limit" and o.volume in sizes:
                     self.last[(x, o.volume, o.side)] = o.price
                     if track:
@@ -506,8 +626,25 @@ class FairValue:
             return self._cache[x]
         mids = [(self.last[(x, v, "bid")] + self.last[(x, v, "ask")]) / 2 for v in self.sizes.get(x, ())
                 if (x, v, "bid") in self.last and (x, v, "ask") in self.last]
-        f = self._cache[x] = statistics.median(mids) if mids else ctx.mid(x)
+        bf = self.bots_fair(x) if self.drop_625 else None
+        f = self._cache[x] = bf if bf is not None else statistics.median(mids) if mids else ctx.mid(x)
         return f
+
+    def bots_fair(self, x):
+        """Mean of the latest pair mids of x's bots other than the 625-lot one (None until one pair is seen)."""
+        if self.bb is not None:
+            return self.bb.fair(x)
+        mids = [(self.last[(x, v, "bid")] + self.last[(x, v, "ask")]) / 2 for v in self.sizes.get(x, ())
+                if v != NOISY_BOT and (x, v, "bid") in self.last and (x, v, "ask") in self.last]
+        return sum(mids) / len(mids) if mids else None
+
+    def quote_age_ms(self, x, side, price, now):
+        """Age of the oldest resting order at (side, price) in x (the head of that level), None if unknown.
+        source='books': time since that level's volume last rose."""
+        if self.bb is not None:
+            return self.bb.age_ms(x, side, price, now)
+        ts = [t for t, sd, px in self.resting.get(x, {}).values() if sd == side and abs(px - price) < 1e-9]
+        return (now - min(ts)) / 1e6 if ts else None
 
     def index(self, ctx):
         if INDEX not in self._cache:
@@ -699,8 +836,224 @@ class IdxMM(_CompMM):
         self.floor = {i: self.etf_edge if i in etf else self.fut_edge for i in self.insts}
 
 
+class Bot625Taker(Module):
+    """Take stocks' quotes that sit >= X from the bots' fair (in practice the 625-lot bot's off-fair quotes).
+
+    fair = mean of the non-625 bots' pair mids (FairValue.bots_fair: live inferred from aggregated books + trade
+    ticks, BookBots); fs = fair - skew * d, d = the stock's position, or its group delta for a stock in a delta
+    group (ASML, SAP: X, X_DUAL, futures). TSLA / NVDA are their own instrument groups on the exchange (the OB5X
+    group is the ETF, index futures and options), so like the five standalone stocks they are capped at 95.
+    Buy IOC at fs - X (rounded down) when the best ask <= fs - X; sell at fs + X likewise. Size = the book volume
+    up to that price (size > 0: also <= size; 95 before 6 Dec); the engine caps it by the room to the far limit
+    (short 95 -> up to 190) and ranks it by edge with the other takes (after hedges, before quotes). Group stocks
+    only up to the room left to the band's upper bound, so a take never triggers a band hedge (no band: not traded).
+    No hedge plan: the inventory is managed by the skew.
+    comp3 validation of the aggregated detector: experiments/agg_detect.py.
+
+    bandit: X per stock from LEVELS by a FloorBandit (epoch_s, half_life epochs); reward = sum over the epoch's
+    fills of (fair at fill - price) * q + (fair markout_s later - fair at fill) * q.
+    cooldown_ms: after an IOC in (stock, side), wait before the next one (live the book may not show our fill yet).
+    Per IOC (log_dir: taker.csv; keep_log: .log): limit price, size, lots filled, avg price, fair, edge vs fair,
+    quote age at the trigger (since the level's volume last rose), markout_s markout vs fair, got_zero (filled 0 =
+    someone was faster).
+    arm_after_s: log-only for the first arm_after_s seconds: detections are logged, nothing is sent; then it prints
+    detections/min per stock and arms if there were any (else it stays off and checks again every arm_after_s).
+    Every detection is logged (detections.csv; keep_log: .det_log) when it appears and whenever its outcome
+    changes: sent, or the reason it was not: log_only, cooldown, group (band room), budget (request rate), limit
+    (position room), self_trade, refused (guard)."""
+    name = "bot625_taker"
+    STOCKS = ("MU", "PLTR", "RDDT", "SNDK", "UBER", "TSLA", "NVDA")
+    LEVELS = (0.03, 0.05, 0.08)
+
+    def __init__(self, edge=0.05, size=0, skew=0.0005, stocks=None, bandit=True, epoch_s=10.0, half_life=6.0,
+                 markout_s=2.0, cooldown_ms=25.0, keep_log=False, arm_after_s=60.0):
+        self.edge, self.size, self.skew = edge, int(size), skew
+        self.arm_ns = int(arm_after_s * 1e9)
+        self.armed = self.arm_ns <= 0
+        self.arm_at = None                  # ns of the next arming check
+        self.det = {}                       # (stock, side) -> (price, outcome) last logged
+        self.det_n = defaultdict(int)       # stock -> detections in the current log-only window
+        self.det_log = [] if keep_log else None
+        self.det_csv = None
+        self.min_edge = 0.0                 # the engine's required edge: X is applied here
+        self.stocks_arg = stocks
+        self.use_bandit, self.epoch_ns, self.hl = bandit, int(epoch_s * 1e9), half_life
+        self.markout_ns, self.cooldown_ns = int(markout_s * 1e9), int(cooldown_ms * 1e6)
+        self.log = [] if keep_log else None
+        self.csv = None
+
+    def setup(self, defs):
+        st = self.STOCKS if self.stocks_arg is None else (
+            self.stocks_arg.split(",") if isinstance(self.stocks_arg, str) else self.stocks_arg)
+        self.stocks = [s for s in st if s in defs]
+        self.inputs = list(self.stocks)
+        start = min(range(len(self.LEVELS)), key=lambda i: abs(self.LEVELS[i] - self.edge))
+        self.bandits = {s: FloorBandit(self.LEVELS, start, self.hl, seed=k) for k, s in enumerate(self.stocks)} \
+            if self.use_bandit else {}
+        self.x = {s: self.LEVELS[start] if self.use_bandit else self.edge for s in self.stocks}
+        self.arm = {s: start for s in self.stocks}
+        self.epoch = {s: (None, 0) for s in self.stocks}     # stock -> (epoch end ns, epoch number)
+        self.epoch_recs = defaultdict(list)                   # (stock, epoch number) -> records
+        self.last_sent = {}                                    # (stock, side) -> ns
+        self.open = {}                                         # order id -> record
+        self.pending = deque()                                 # records waiting for their markout
+        self.closing = deque()                                 # (stock, epoch number, arm, scoring ns)
+        self._next_slow = 0
+
+    def open_log(self, log_dir):
+        import csv
+        import os
+        path = os.path.join(log_dir, "taker.csv")
+        new = not os.path.exists(path)
+        self.csv = csv.writer(open(path, "a", newline="", buffering=1))
+        if new:
+            self.csv.writerow(["time_ns", "stock", "side", "X", "limit", "size", "filled", "avg_px", "fair",
+                               "edge", "quote_age_ms", "markout", "got_zero"])
+        path = os.path.join(log_dir, "detections.csv")
+        new = not os.path.exists(path)
+        self.det_csv = csv.writer(open(path, "a", newline="", buffering=1))
+        if new:
+            self.det_csv.writerow(["time_ns", "stock", "side", "price", "volume", "fair", "edge", "X", "src",
+                                   "quote_age_ms", "outcome"])
+
+    def _detect(self, now, s, side, px, vol, fair, x, src, age, outcome):
+        """Log a detection when it is new (stock, side, price) or its outcome changed."""
+        key = (s, side)
+        last = self.det.get(key)
+        if last is not None and last == (px, outcome):
+            return
+        if last is None or last[0] != px:
+            self.det_n[s] += 1
+        self.det[key] = (px, outcome)
+        edge = (fair - px) if side == "bid" else (px - fair)
+        row = [now, s, side, px, vol, round(fair, 4), round(edge, 4), x, src,
+               None if age is None else round(age, 1), outcome]
+        if self.det_csv is not None:
+            self.det_csv.writerow(row)
+        if self.det_log is not None:
+            self.det_log.append(row)
+
+    def on_skip(self, o, reason, now):
+        m = getattr(o, "meta", {})
+        self._detect(now, o.instrument, o.side, m.get("best"), m.get("vol"), m.get("fair"), m.get("x"),
+                     m.get("src"), m.get("age"), reason)
+
+    def _check_arm(self, now):
+        if self.arm_at is None:
+            self.arm_at = now + self.arm_ns
+            return
+        if now < self.arm_at:
+            return
+        mins = self.arm_ns / 6e10
+        per = " ".join(f"{s}={self.det_n[s] / mins:.1f}" for s in self.stocks)
+        self.armed = sum(self.det_n.values()) > 0
+        print(f"[bot625_taker] log-only {self.arm_ns / 1e9:.0f} s: detections/min {per} -> "
+              f"{'ARMED' if self.armed else 'NOT armed (no detections), checking again'}", file=sys.stderr, flush=True)
+        self.det_n.clear()
+        self.arm_at = now + self.arm_ns
+
+    def _roll_epoch(self, s, now):
+        end, k = self.epoch[s]
+        if end is not None and now < end:
+            return
+        if end is not None:
+            self.closing.append((s, k, self.arm[s], end + self.markout_ns + 500_000_000))
+        if self.bandits:
+            self.arm[s] = self.bandits[s].choose()
+            self.x[s] = self.LEVELS[self.arm[s]]
+        self.epoch[s] = (now + self.epoch_ns, k + 1)
+
+    def opportunities(self, ctx):
+        out = []
+        if not self.armed:
+            self._check_arm(ctx.now)
+        for s in self.stocks:
+            self._roll_epoch(s, ctx.now)
+            f = ctx.fv_bots(s)
+            if f is None:
+                self.det.pop((s, "bid"), None)
+                self.det.pop((s, "ask"), None)
+                continue
+            in_group = ctx.in_group(s)
+            d = ctx.gdelta(s) if in_group else ctx.pos.get(s, 0)
+            fs = f - self.skew * d
+            x, t = self.x[s], ctx.tick(s)
+            book = ctx.books.get(s)
+            if book is None:
+                continue
+            for side, lv, lim, ok in (("bid", book.asks, round_to_tick(fs - x, t, False), lambda p, l: p <= l + 1e-9),
+                                      ("ask", book.bids, round_to_tick(fs + x, t, True), lambda p, l: p >= l - 1e-9)):
+                if not lv or not ok(lv[0].price, lim):
+                    self.det.pop((s, side), None)
+                    continue
+                opp_side = "ask" if side == "bid" else "bid"
+                vol = sum(q.volume for q in lv if ok(q.price, lim))
+                meta = dict(fair=f, x=x, best=lv[0].price, vol=vol, src=ctx.quote_src(s, opp_side, lv[0].price),
+                            age=ctx.quote_age(s, opp_side, lv[0].price))
+                why = None
+                if not self.armed:
+                    why = "log_only"
+                elif ctx.now - self.last_sent.get((s, side), -10**18) < self.cooldown_ns:
+                    why = "cooldown"
+                size = min(vol, self.size if self.size > 0 else vol, ctx.taker_room(s, side))
+                if why is None and size < 1:
+                    why = "group"
+                if why is not None:
+                    self._detect(ctx.now, s, side, lv[0].price, vol, f, x, meta["src"], meta["age"], why)
+                    continue
+                edge = (f - lv[0].price) if side == "bid" else (lv[0].price - f)
+                o = Opp(self.name, s, side, lim, int(size), edge, [], "take")
+                o.meta = meta
+                out.append(o)
+        return out
+
+    def on_sent(self, oid, o, size, now):
+        self.last_sent[(o.instrument, o.side)] = now
+        m = getattr(o, "meta", {})
+        self._detect(now, o.instrument, o.side, m.get("best"), m.get("vol"), m.get("fair"), m.get("x"),
+                     m.get("src"), m.get("age"), f"sent {size}")
+        rec = dict(t=now, stock=o.instrument, side=o.side, x=m.get("x"), limit=o.price, size=size, filled=0,
+                   notional=0.0, fair=m.get("fair"), age=m.get("age"), epoch=self.epoch[o.instrument][1])
+        self.open[oid] = rec
+        self.pending.append(rec)
+        self.epoch_recs[(o.instrument, rec["epoch"])].append(rec)
+
+    def on_fill(self, oid, q, price, now):
+        rec = self.open.get(oid)
+        if rec is not None:
+            rec["filled"] += abs(q)
+            rec["notional"] += abs(q) * price
+
+    def slow(self, now, ctx):
+        if now < self._next_slow:
+            return
+        self._next_slow = now + 100_000_000
+        while self.pending and now >= self.pending[0]["t"] + self.markout_ns:
+            r = self.pending.popleft()
+            f2 = ctx.fv_bots(r["stock"])
+            sg = 1 if r["side"] == "bid" else -1
+            q = r["filled"]
+            avg = r["notional"] / q if q else None
+            r["edge"] = sg * (r["fair"] - avg) * q if q else 0.0
+            r["markout"] = sg * (f2 - r["fair"]) * q if q and f2 is not None else 0.0
+            row = [r["t"], r["stock"], r["side"], r["x"], r["limit"], r["size"], q,
+                   None if avg is None else round(avg, 4), round(r["fair"], 4), round(r["edge"], 4),
+                   None if r["age"] is None else round(r["age"], 1), round(r["markout"], 4), int(q == 0)]
+            if self.csv is not None:
+                self.csv.writerow(row)
+            if self.log is not None:
+                self.log.append(row)
+        for oid in [k for k, v in self.open.items() if now - v["t"] > self.markout_ns + 1_000_000_000]:
+            del self.open[oid]
+        while self.closing and now >= self.closing[0][3]:
+            s, k, arm, _ = self.closing.popleft()
+            recs = self.epoch_recs.pop((s, k), [])
+            if self.bandits:
+                self.bandits[s].update(arm, sum(r.get("edge", 0.0) + r.get("markout", 0.0) for r in recs))
+
+
 MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, SmallMM,
-                               FutMM, IdxMM)}
+                               FutMM, IdxMM, Bot625Taker)}
 
 # Bandit floor levels per quoted instrument kind (both sides share one bandit)
 BANDIT_LEVELS = {"STOCK_FUTURE": (0.10, 0.15, 0.20, 0.25, 0.30), "DUAL": (0.04, 0.06, 0.08, 0.10),
@@ -943,7 +1296,8 @@ class FVEngine:
     def __init__(self, modules=None, position_limit=30, max_actions_per_s=20, hedge_slack=0.05, unwind=1.0,
                  hedge_wait_ms=200, delta_limit=95, band=None, fair_sizes=None, idx_band=None, skew=None,
                  bandit=False, fixed_level=None, epoch_s=30.0, index_weights=None, log_dir=None,
-                 keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0):
+                 keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0,
+                 drop_duals="ASML_DUAL:8,SAP_DUAL:12", fair_drop_625=True, fair_source="books"):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -968,7 +1322,14 @@ class FVEngine:
         idx_inv_skew: (own, others) per 100 lots, or an 'own,others' string, e.g. '-0.067,-0.046' (see
         FairValue; needs idx_offset_hl). None = off.
         idx_room: 'hedge' = OB5X quotes may fill up to band hi plus the hedge legs' room (like the X group);
-        'band' = only up to band hi, each quote on its own (the flow rebalances; IOC hedges on overshoot)."""
+        'band' = only up to band hi, each quote on its own (the flow rebalances; IOC hedges on overshoot).
+        drop_duals: 'INST:rate,...': with bot625_taker, cancel and stop quoting INST while the taker has sent
+        >= rate IOCs/s over the last 5 s (its takes come first; a quote that cannot be requoted goes stale).
+        fair_drop_625: stock fair (and everything built on it: futures, duals, index, hedge accounting) = mean of
+        the non-625 bots' pair mids; the 625 bot's quotes are noise around it (experiments/bot625_offfair.py:
+        sd 0.09-0.16, the 625 bot closes the gap, the others do not move). False = median of all bots (before 5 Dec).
+        fair_source: 'books' = the bots' quotes inferred from aggregated books + trade ticks (BookBots; all the live
+        client gives); 'orders' = the per-order feed (offline only: SimExchange(order_feed=True))."""
         self.band = _pair(band)
         self.idx_band = _pair(idx_band) or self.band or (40.0, 70.0)
         self.skew = skew
@@ -980,7 +1341,8 @@ class FVEngine:
         self._hedge_csv = self._mod_csv = self._off_csv = None
         self.idx_room = idx_room
         inv = _pair(idx_inv_skew)
-        self.fair = FairValue(fair_sizes, idx_offset_hl, None if inv is None else (inv[0] / 100, inv[1] / 100))
+        self.fair = FairValue(fair_sizes, idx_offset_hl, None if inv is None else (inv[0] / 100, inv[1] / 100),
+                              fair_drop_625, fair_source)
         self._ctx = None
         self._pc = None
         if modules is None:
@@ -1011,6 +1373,13 @@ class FVEngine:
         self._resid_since = {}               # group -> (first ns a residual delta was seen)
         self.defs = None
         self.stats = defaultdict(lambda: defaultdict(float))   # module -> counters
+        self.drop_duals = {}
+        for item in (drop_duals.split(",") if isinstance(drop_duals, str) else drop_duals or ()):
+            if not item:
+                continue
+            k, v = item.split(":") if isinstance(item, str) else item
+            self.drop_duals[k] = float(v)
+        self._taker_sent = deque()           # bot625_taker IOC send times (last 5 s)
 
     # ---- bookkeeping ----
     def _setup(self, exchange):
@@ -1047,7 +1416,10 @@ class FVEngine:
                 m.skew = self.skew
         needed = {"ASML"} | {b for m in mm for b in getattr(m, "bases", ()) if b in self.defs} \
             | ({INDEX, *_index_weights(self.defs)} if any(m.name == "idx_mm" for m in mm) else set())
-        self.fair.setup(self.defs, needed, self.index_weights)
+        taker = [s for m in self.modules if isinstance(m, Bot625Taker) for s in m.stocks]
+        self.fair.setup(self.defs, needed | set(taker), self.index_weights, ages=taker)
+        self._mods = {m.name: m for m in self.modules}
+        self._slow_mods = [m for m in self.modules if hasattr(m, "slow")]
         if mm:
             self.ctl = FloorControl(self, mm, bandit=self.bandit, fixed_level=self.fixed_level,
                                     epoch_s=self.epoch_s, half_life=self.bandit_hl, log_dir=self.log_dir)
@@ -1065,6 +1437,9 @@ class FVEngine:
                 return w
             self._hedge_csv = open_csv("hedges.csv", ["time_ns", "group", "instrument", "side", "volume", "price"])
             self._mod_csv = open_csv("modules.csv", ["time_ns", "key", "fills", "lots", "edge", "cost"])
+            for m in self.modules:
+                if hasattr(m, "open_log"):
+                    m.open_log(self.log_dir)
             if INDEX in self.groups and self.fair.offset_hl is not None:
                 self._off_csv = open_csv("offsets.csv", ["time_ns", "instrument", "maker_mid", "stock_fair",
                                                          "offset", "offset_ewma", "maker_inv"])
@@ -1222,6 +1597,9 @@ class FVEngine:
                             self.ctl.on_quote_fill(now, n, q, tr.price, f, self._w(n, now))
                     if self.fill_log is not None:
                         self.fill_log.append((now, n, module, q, tr.price, f))
+                    cb = getattr(self._mods.get(module), "on_fill", None)
+                    if cb is not None:
+                        cb(tr.order_id, q, tr.price, now)
                     if plans:
                         self._assign_hedge(q, plans, group, module)
 
@@ -1290,6 +1668,9 @@ class FVEngine:
         self._inflight.clear()
         self._hold.clear()
         self._pc = None
+        if self.fair.bb is not None:             # a fresh client: no book diff across the gap (cold start)
+            self.fair.bb.prev.clear()
+            self.fair._seen_book.clear()
         if not any(exchange.get_positions().values()):
             self.owed.clear()
             self._foreign.clear()
@@ -1302,7 +1683,7 @@ class FVEngine:
         if self.defs is None:
             self._setup(exchange)
         now = now_ns(exchange)
-        self.fair.update(exchange)
+        self.fair.update(exchange, now)
         self._process_fills(exchange, self.names)
         self._reconcile_groups(now)
         ctx = Ctx(exchange, self.defs, self.names, now)
@@ -1319,6 +1700,11 @@ class FVEngine:
             return gd[b]
         ctx.gdelta = gdelta
         ctx.w = lambda iid: self._w(iid, now)
+        ctx.fv_bots = self.fair.bots_fair                                       # bot625_taker
+        ctx.in_group = lambda iid: iid in self._grp_of
+        ctx.taker_room = lambda iid, side: self._taker_room(iid, side, gdelta)
+        ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
+        ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         self._ctx = ctx
         self._send_hedges(exchange, ctx, now)
         opps = [o for m in self.modules for o in m.opportunities(ctx)]
@@ -1326,8 +1712,22 @@ class FVEngine:
         self._maintain_quotes(exchange, ctx, [o for o in opps if o.kind == "quote"])
         self._slow(now, ctx)
 
+    def _taker_room(self, inst, side, gdelta):
+        """Lots a take may add: unlimited here (the position limit applies in _takes) unless inst is in a delta
+        group: then only up to the band's upper bound (no band: 0), so it never triggers a band hedge."""
+        b = self._grp_of.get(inst)
+        if b is None:
+            return float("inf")
+        band = self._band_of(b)
+        if not band:
+            return 0.0
+        sgn = 1 if side == "bid" else -1
+        return max(0.0, band[1] - sgn * gdelta(inst)) / self._w(inst, now_ns(self._ex))
+
     def _slow(self, now, ctx):
         """Off the reaction path (after this pass's actions): markouts, epochs, bandit, stats log."""
+        for m in self._slow_mods:
+            m.slow(now, ctx)
         if self.ctl is None or now < getattr(self, "_next_slow", 0):
             return
         self._next_slow = now + 100_000_000
@@ -1480,11 +1880,21 @@ class FVEngine:
                     and self._exit_lots(m, o.instrument, o.side) > 0:
                 ranked.append((o, self._exit_lots(m, o.instrument, o.side)))   # exit only, capped at the position
         ranked.sort(key=lambda x: -x[0].edge)
-        for o, exit_cap in ranked:
+
+        def skip(o, why):            # bot625_taker logs every detection it did not act on, with the reason
+            cb = getattr(mods[o.module], "on_skip", None)
+            if cb is not None:
+                cb(o, why, now_ns(exchange))
+        for k, (o, exit_cap) in enumerate(ranked):
             now = now_ns(exchange)
             legs = max((len(p) for p in o.plans), default=0)
             if self._used(now) + 1 + legs > self.budget:
+                for o2, _ in ranked[k:]:
+                    skip(o2, "budget")
                 break
+            if o.module == Bot625Taker.name and self._own_cross(exchange, o.instrument, o.side, o.price):
+                skip(o, "self_trade")
+                continue
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
             if exit_cap is not None:
                 size = min(size, exit_cap)
@@ -1510,6 +1920,7 @@ class FVEngine:
                         plan_ok, size = plan, s
                         break
             if plan_ok is None or size < 1:
+                skip(o, "limit")
                 continue
             plans = [plan_ok] + [p for p in o.plans if p is not plan_ok] if o.plans else []
             if o.group:
@@ -1520,8 +1931,15 @@ class FVEngine:
             self.stats[o.module]["edge_sum"] += o.edge
             if exit_cap is not None:
                 self.stats[o.module]["exits"] += 1
+            if o.module == Bot625Taker.name:
+                self._taker_sent.append(now)
             if r.success:
                 self._take_plans[r.order_id] = (o.module, plans, o.group)
+                cb = getattr(mods[o.module], "on_sent", None)
+                if cb is not None:
+                    cb(r.order_id, o, size, now)
+            else:
+                skip(o, f"refused: {getattr(r, 'error_reason', '')}"[:80])
                 self._process_fills(exchange, [o.instrument])
                 self._send_hedges(exchange, Ctx(exchange, self.defs, self.names, now_ns(exchange)), now_ns(exchange))
 
@@ -1579,6 +1997,15 @@ class FVEngine:
                 del self._hold[key]
             elif key in want:
                 want[key] = None
+        if self.drop_duals:            # budget short: the taker's IOCs come first; cancel quotes we cannot keep fresh
+            while self._taker_sent and self._taker_sent[0] <= now - 5_000_000_000:
+                self._taker_sent.popleft()
+            rate = len(self._taker_sent) / 5.0
+            for key in want:
+                lim = self.drop_duals.get(key[0])
+                if lim is not None and rate >= lim:
+                    want[key] = None
+                    self.stats["dropped_" + key[0]]["ticks"] += 1
         # the budget goes first to removing quotes, then by fills per action (live 4 Dec):
         # ETF > futures on a stock > X_DUAL with futures (ASML_DUAL) > other X_DUAL > index futures
         order = sorted(want.items(), key=lambda kv: (kv[1] is not None, self._quote_rank(kv[0][0])))

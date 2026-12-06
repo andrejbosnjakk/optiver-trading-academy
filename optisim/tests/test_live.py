@@ -5,7 +5,7 @@ moves forward 0.25 ms on every is_connected() call, so the no-sleep live loop ad
 time. Then:
   1. live_runner with DualMM, 2 min, --duration-s: clean stop, max_pos and 20 actions/s respected,
      no exchange violations, CSV logs written
-  2. kill switch on loss (max_loss=1): stops, no open orders, pair imbalance closed
+  2. kill switch on loss (max_loss=1): stops, no open orders; on stop only deletes (no flattening)
   3. kill switch on two disconnects
   4. flatten.py closes every position
 
@@ -55,9 +55,13 @@ from optisim.live import live_runner  # noqa: E402
 from optisim.live.guard import Guard  # noqa: E402
 
 
-def imbalances(ex):
-    p = ex.get_positions()
-    return {o: p[o] + p[o + "_DUAL"] for o in ("ASML", "SAP")}
+def only_deletes_after_kill(log_dir):
+    """On stop the guard deletes orders and sends nothing else (no flattening)."""
+    ev = pd.read_csv(Path(log_dir) / "events.csv")
+    t_kill = ev[ev.event == "kill_switch"].time_ns.iloc[0]
+    acts = pd.read_csv(Path(log_dir) / "actions.csv")
+    after = acts[acts.time_ns >= t_kill]
+    return set(after.action) <= {"delete", "delete_orders"}
 
 
 def check(name, cond, checks):
@@ -84,8 +88,8 @@ def main():
           f"max actions in 1s {per_s}, max |pos| {pnl[pos_cols].abs().max().max()}, "
           f"final pnl {guard.last_pnl:.2f}, stop: {guard.kill_reason}")
     check("1 stopped after duration", guard.stopped and guard.kill_reason == "duration reached", checks)
-    check("1 no open orders, pair imbalance 0", not any(ex.get_outstanding_orders(i) for i in ex.instruments)
-          and not any(imbalances(ex).values()), checks)
+    check("1 no open orders, only deletes after the stop", not any(ex.get_outstanding_orders(i) for i in ex.instruments)
+          and only_deletes_after_kill(log1), checks)
     check("1 <= 20 actions sent in any 1s", per_s <= 20, checks)
     check("1 |position| <= max_pos 30", pnl[pos_cols].abs().max().max() <= 30
           and all(abs(v) <= 30 for v in ex.get_positions().values()), checks)
@@ -100,8 +104,8 @@ def main():
     live_runner.run(ex, g)
     print(f"run 2: stop: {g.kill_reason}; positions {ex.get_positions()}")
     check("2 loss kill switch stops", g.stopped and g.kill_reason.startswith("pnl"), checks)
-    check("2 no open orders, pair imbalance 0", not any(ex.get_outstanding_orders(i) for i in ex.instruments)
-          and not any(imbalances(ex).values()), checks)
+    check("2 no open orders, only deletes after the stop", not any(ex.get_outstanding_orders(i) for i in ex.instruments)
+          and only_deletes_after_kill(OUT / "loss"), checks)
 
     # 4. flatten what run 2 left
     def sim_wait(seconds):

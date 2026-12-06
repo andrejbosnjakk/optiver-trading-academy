@@ -52,6 +52,8 @@ def build(argv=None):
     ap.add_argument("--max-loss", type=float, default=500)
     ap.add_argument("--loss-avg-s", type=float, default=0,
                     help="judge max-loss on the average pnl over this many seconds (0: the raw mid pnl)")
+    ap.add_argument("--max-realised-loss", type=float, default=None,
+                    help="stop when realised pnl since start (average cost; open positions not marked) < -this")
     ap.add_argument("--max-actions-per-s", type=int, default=20)
     ap.add_argument("--max-disconnects", type=int, default=2)
     ap.add_argument("--duration-s", type=float, help="stop (with the clean shutdown) after this long")
@@ -68,7 +70,8 @@ def build(argv=None):
         params.setdefault("position_limit", a.max_pos)
     guard = Guard(cls(**params), max_pos=a.max_pos, max_loss=a.max_loss, max_disconnects=a.max_disconnects,
                   max_actions_per_s=a.max_actions_per_s, log_dir=a.log_dir, duration_s=a.duration_s,
-                  exchange_factory=_exchange_cls(), loss_avg_s=a.loss_avg_s)
+                  exchange_factory=_exchange_cls(), loss_avg_s=a.loss_avg_s,
+                  max_realised_loss=a.max_realised_loss)
     return guard, a
 
 
