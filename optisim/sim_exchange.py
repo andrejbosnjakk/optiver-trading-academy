@@ -29,7 +29,7 @@ DELTA_GRACE_NS = 10 * 10**9
 DELTA_CLOSE_FRACTION = 0.10
 DELTA_PENALTY_PCT = 0.02
 
-ORDER_TYPE_LIMIT, ORDER_TYPE_IOC = "limit", "ioc"
+ORDER_TYPE_LIMIT, ORDER_TYPE_IOC, ORDER_TYPE_POST_ONLY = "limit", "ioc", "post_only"
 _CHUNK = 1_000_000
 _INF = float("inf")
 _OUR_ID_BASE = 10**12  # our order ids / trade ids live far away from historical ids
@@ -107,6 +107,9 @@ class _NoOrderFeed:
 
 
 class SimExchange:
+    # After an order call returns, its fills, position and resting state are visible together.
+    settles_orders_synchronously = True
+
     def __init__(self, events, latency_ms=5.0, max_nr_trade_history=100, instrument_defs=None, option_vol=0.3,
                  order_feed=False):
         """order_feed: expose the public per-order feed (_i.poll_new_orders) like an order-subscribed client.
@@ -470,7 +473,7 @@ class SimExchange:
     def insert_order(self, instrument_id, *, price, volume, side, order_type=ORDER_TYPE_LIMIT) -> InsertOrderResponse:
         assert self.is_connected(), "Cannot call function until connected. Call connect() first"
         assert side in SIDES, f"Invalid value ({side}) for parameter 'side'."
-        assert order_type in (ORDER_TYPE_LIMIT, ORDER_TYPE_IOC), "order_type must be one of ['limit', 'ioc']"
+        assert order_type in (ORDER_TYPE_LIMIT, ORDER_TYPE_IOC, ORDER_TYPE_POST_ONLY)
         sent, err = self._begin_action()
 
         def done(ok, oid, err):
@@ -489,6 +492,11 @@ class SimExchange:
         if abs(price * 100 - tick) > 1e-6 or tick % self._tick_mult[inst]:
             return done(False, None, f"price is not a multiple of the tick size {self.defs[instrument_id].tick_size}")
         s = SIDES[side]
+        if order_type == ORDER_TYPE_POST_ONLY:
+            book = self.get_last_price_book(instrument_id)
+            opposite = book.asks if s == BID else book.bids
+            if opposite and (price >= opposite[0].price if s == BID else price <= opposite[0].price):
+                return done(False, None, "post-only order would cross")
         viol = self._limit_violation(inst, s, volume)
         if viol:
             self.violations[viol] += 1
@@ -499,8 +507,9 @@ class SimExchange:
         self._next_id += 1
         self._seq += 1
         o = _OurOrder(oid, inst, s, tick, volume, order_type, self._seq)
-        self._match_aggressive(o)
-        if order_type == ORDER_TYPE_LIMIT and o.volume > 0:
+        if order_type != ORDER_TYPE_POST_ONLY:
+            self._match_aggressive(o)
+        if order_type != ORDER_TYPE_IOC and o.volume > 0:
             self._rest(o)
         return done(True, oid, None)
 

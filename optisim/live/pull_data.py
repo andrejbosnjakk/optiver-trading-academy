@@ -1,6 +1,6 @@
 """
 Run in the Optibook devenv terminal:
-    python pull_data.py            # last 14 days
+    python pull_data.py            # last 1 day
     python pull_data.py 3          # last 3 days
 Then:
     cd /home/workspace && tar czf dump.tar.gz optibook_dump
@@ -17,7 +17,7 @@ from optibook.historical_data_loader import HistoricalDataLoader
 
 logging.getLogger("client").setLevel("ERROR")
 
-DAYS = int(sys.argv[1]) if len(sys.argv) > 1 else 14
+DAYS = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 OUT = "/home/workspace/optibook_dump"
 os.makedirs(f"{OUT}/data", exist_ok=True)
 LOG = open(f"{OUT}/log.txt", "w")

@@ -468,6 +468,58 @@ class SmallMM(Module):
         return out
 
 
+class PassiveExit(Module):
+    """Offline reducing quotes against the same non-625 fair used by the taker."""
+    name = "passive_exit"
+    STOCKS = ("MU", "RDDT", "UBER")
+    SIZE = 20
+    MIN_EDGE = 0.02
+
+    def setup(self, defs):
+        self.inputs = [stock for stock in self.STOCKS if stock in defs]
+        self.fills = {}
+        self.pending_markouts = deque()
+
+    def opportunities(self, ctx):
+        out = []
+        for stock in self.inputs:
+            position = ctx.pos.get(stock, 0)
+            fair = ctx.fv_bots(stock)
+            if not position or fair is None:
+                continue
+            side = "ask" if position > 0 else "bid"
+            opposite = "bid" if position > 0 else "ask"
+            own_side, other_side = ctx.best(stock, side, True), ctx.best(stock, opposite)
+            if not own_side or not other_side:
+                continue
+            tick = ctx.tick(stock)
+            level, touch = own_side[0], other_side[0]
+            if side == "ask":
+                price = round_to_tick(max(level - tick, touch + tick, fair + self.MIN_EDGE), tick, True)
+                edge = price - fair
+            else:
+                price = round_to_tick(min(level + tick, touch - tick, fair - self.MIN_EDGE), tick, False)
+                edge = fair - price
+            out.append(Opp(self.name, stock, side, price, self.SIZE, edge, kind="quote"))
+        return out
+
+    def record_fill(self, trade, quantity, fair):
+        record = {"time_ns": int(trade.timestamp.timestamp() * 1e9), "instrument": trade.instrument_id,
+                  "order_id": trade.order_id, "trade_id": trade.trade_id, "signed_lots": quantity,
+                  "price": trade.price, "fair": fair, "edge": (fair - trade.price) * quantity if fair is not None else None,
+                  "markout_2s": None}
+        self.fills[trade.trade_id] = record
+        if fair is not None:
+            self.pending_markouts.append(record)
+
+    def slow(self, now, ctx):
+        while self.pending_markouts and self.pending_markouts[0]["time_ns"] + 2_000_000_000 <= now:
+            fill = self.pending_markouts.popleft()
+            fair = ctx.fv_bots(fill["instrument"])
+            if fair is not None:
+                fill["markout_2s"] = (fair - fill["fair"]) * fill["signed_lots"]
+
+
 # =========================================================================================
 # Fair value from the bots' quote pairs
 # =========================================================================================
@@ -1101,7 +1153,7 @@ class Bot625Taker(Module):
 
 
 MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, SmallMM,
-                               FutMM, IdxMM, Bot625Taker)}
+                               FutMM, IdxMM, Bot625Taker, PassiveExit)}
 
 # Bandit floor levels per quoted instrument kind (both sides share one bandit)
 BANDIT_LEVELS = {"STOCK_FUTURE": (0.10, 0.15, 0.20, 0.25, 0.30), "DUAL": (0.04, 0.06, 0.08, 0.10),
@@ -1444,9 +1496,14 @@ class FVEngine:
         self._taker_breaches_seen = 0
         self._taker_pause_until = 0
         self._taker_ioc_until = {}           # stock -> time to allow its last IOC fill to settle
+        self._exit_stocks = set()
+        self._exit_iocs = {}                # (stock, side) -> outstanding size during synchronous submission
 
     # ---- bookkeeping ----
     def _setup(self, exchange):
+        passive = next((m for m in self.modules if m.name == PassiveExit.name), None)
+        if passive is not None and not getattr(exchange, "settles_orders_synchronously", False):
+            raise ValueError("passive_exit requires offline synchronous fills and post-only orders")
         if not hasattr(exchange, "sim_time_ns") and any(m.name == Bot625Taker.name for m in self.modules):
             allowed = set(Bot625Taker.STOCKS) - {"SNDK"}
             if (not self.taker_stocks or not set(self.taker_stocks) <= allowed
@@ -1457,6 +1514,17 @@ class FVEngine:
         self.defs = exchange.get_instruments()
         for m in self.modules:
             m.setup(self.defs)
+        if passive is not None:
+            allowed = {"dual_arb", "stock_futures", "fut_mm", "idx_mm", Bot625Taker.name, PassiveExit.name}
+            candidates = set(passive.inputs)
+            taker_stocks = {stock for m in self.modules if isinstance(m, Bot625Taker) for stock in m.stocks}
+            if (self.taker_position_cap != HEDGED_LIMIT or not candidates or not candidates <= taker_stocks
+                    or any(m.name not in allowed for m in self.modules)
+                    or any(stock + "_DUAL" in self.defs for stock in candidates)
+                    or any(_type(d) in ("STOCK_FUTURE", "STOCK_OPTION") and d.base_instrument_id in candidates
+                           for d in self.defs.values())):
+                raise ValueError("passive_exit requires the guarded taker on standalone candidate stocks")
+            self._exit_stocks = candidates
         self.names = sorted({n for m in self.modules for n in m.inputs})
         # delta groups: stock X, X_DUAL (delta 1) and the futures on X (delta exp(r*tau)), if a group module runs
         self.groups = {}
@@ -1637,8 +1705,13 @@ class FVEngine:
         for n in names:
             for tr in exchange.poll_new_trades(n):
                 q = tr.volume if tr.side == "bid" else -tr.volume
-                mm = tr.order_id in self._hedge_ids or self._take_plans.get(tr.order_id, ("",))[0] in MM_MODULES
-                f = self.fair(n, self._ctx, quote=mm) if self._ctx is not None else None
+                origin = self._take_plans.get(tr.order_id, ("",))[0]
+                mm = tr.order_id in self._hedge_ids or origin in MM_MODULES
+                if origin == PassiveExit.name:
+                    f = self.fair.bots_fair(n)
+                    self._mods[origin].record_fill(tr, q, f)
+                else:
+                    f = self.fair(n, self._ctx, quote=mm) if self._ctx is not None else None
                 if tr.order_id in self._hedge_ids:
                     self.owed[n] -= q
                     if self._inflight.get(n, (None,))[0] == tr.order_id:
@@ -1803,6 +1876,15 @@ class FVEngine:
             return max(0, -pos - outstanding)
         pos = self._positions().get(inst, 0) * sign
         return max(0, self.taker_position_cap - pos)
+
+    def _exit_reservations(self, inst, side, exclude=None):
+        resting = sum(o.volume for oid, o in self._ex.get_outstanding_orders(inst).items()
+                      if oid != exclude and o.side == side)
+        return resting + self._exit_iocs.get((inst, side), 0)
+
+    def _reducing_room(self, inst, side, reserved):
+        pos = self._ex.get_positions().get(inst, 0)
+        return max(0, (pos if side == "ask" else -pos) - reserved)
 
     def _taker_room(self, inst, side, gdelta):
         """Lots a take may add: unlimited here (the position limit applies in _takes) unless inst is in a delta
@@ -2017,6 +2099,10 @@ class FVEngine:
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
             if o.module == Bot625Taker.name:
                 size = min(size, self._taker_trial_room(o.instrument, o.side))
+            if o.instrument in self._exit_stocks:
+                reserved = self._exit_reservations(o.instrument, o.side)
+                if reserved:
+                    size = min(size, self._reducing_room(o.instrument, o.side, reserved))
             if o.instrument == "OB5X_ETF" or _type(self.defs[o.instrument]) == "STOCK":
                 size = self._exposure().room(o.instrument, o.side, size)
             if exit_cap is not None:
@@ -2050,8 +2136,7 @@ class FVEngine:
                 plans = o.plans
             if o.instrument == "OB5X_ETF" or _type(self.defs[o.instrument]) == "STOCK":
                 self._exposure().reserve(o.instrument, o.side, size)
-            r = self._send(exchange, exchange.insert_order, o.instrument, price=o.price, volume=size, side=o.side,
-                           order_type="ioc")
+            r = self._take_ioc(exchange, o, size)
             self.stats[o.module]["takes"] += 1
             self.stats[o.module]["edge_sum"] += o.edge
             if exit_cap is not None:
@@ -2069,6 +2154,19 @@ class FVEngine:
                 skip(o, f"refused: {getattr(r, 'error_reason', '')}"[:80])
                 self._process_fills(exchange, [o.instrument])
                 self._send_hedges(exchange, Ctx(exchange, self.defs, self.names, now_ns(exchange)), now_ns(exchange))
+
+    def _take_ioc(self, exchange, opp, size):
+        key = opp.instrument, opp.side
+        track = opp.instrument in self._exit_stocks
+        if track:
+            self._exit_iocs[key] = size
+        try:
+            return self._send(exchange, exchange.insert_order, opp.instrument, price=opp.price,
+                              volume=size, side=opp.side, order_type="ioc")
+        finally:
+            if track:
+                # The offline exchange settles the entire IOC before returning.
+                self._exit_iocs.pop(key)
 
     def _maintain_quotes(self, exchange, ctx, opps):
         batch, inserts = self._batch(exchange), []
@@ -2136,7 +2234,8 @@ class FVEngine:
                     self.stats["dropped_" + key[0]]["ticks"] += 1
         # the budget goes first to removing quotes, then by fills per action (live 4 Dec):
         # ETF > futures on a stock > X_DUAL with futures (ASML_DUAL) > other X_DUAL > index futures
-        order = sorted(want.items(), key=lambda kv: (kv[1] is not None, self._quote_rank(kv[0][0])))
+        order = sorted(want.items(), key=lambda kv: (kv[0][0] in self._exit_stocks,
+                                                    kv[1] is not None, self._quote_rank(kv[0][0])))
         for (inst, side), o in order:
             now = now_ns(exchange)
             if self._used(now) >= self.budget:
@@ -2146,6 +2245,9 @@ class FVEngine:
             if oid and cur is None:
                 del self._quotes[(inst, side)]
                 oid = None
+            if inst in self._exit_stocks:
+                self._queue_exit_quote(exchange, exposure, batch, inserts, (inst, side), o, oid, cur, now)
+                continue
             size = hard = 0
             if o is not None:
                 hard = int(self._capacity(inst, side, replacing_quote=True))
@@ -2201,3 +2303,35 @@ class FVEngine:
             self._batch_sizes[(inst, side)] = size
             inserts.append(((inst, side), o, batch.insert(inst, price=o.price, volume=size, side=side,
                                                           order_type="limit")))
+
+    def _queue_exit_quote(self, exchange, exposure, batch, inserts, key, opp, oid, current, now):
+        inst, side = key
+        size = 0
+        if opp is not None:
+            reserved = self._exit_reservations(inst, side, exclude=oid)
+            size = min(opp.size, self._reducing_room(inst, side, reserved),
+                       int(self._capacity(inst, side, replacing_quote=True)))
+        if current is not None:
+            if size < current.volume or abs(current.price - opp.price) >= 1e-9 or exposure.over_limit(inst, side):
+                self._sent.append(now)
+                batch.delete(inst, order_id=oid)
+            # Keep tracking until a subsequent exchange snapshot confirms retirement.
+            return
+        if size <= 0 or self._exit_iocs.get((inst, "bid")) or self._exit_iocs.get((inst, "ask")):
+            return
+        if exchange.get_outstanding_orders(inst):
+            return
+        book = exchange.get_last_price_book(inst)
+        if book is None:
+            return
+        opposite = book.asks if side == "bid" else book.bids
+        if not opposite or (opp.price >= opposite[0].price if side == "bid" else opp.price <= opposite[0].price):
+            return
+        size = exposure.room(inst, side, size)
+        if size < 1:
+            return
+        exposure.reserve(inst, side, size)
+        self._sent.append(now)
+        self._batch_new[key] = size
+        self._batch_sizes[key] = size
+        inserts.append((key, opp, batch.insert(inst, price=opp.price, volume=size, side=side, order_type="post_only")))
