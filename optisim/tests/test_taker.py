@@ -1,7 +1,7 @@
 """bot625_taker: trigger, size, skew, group room, cooldown, log-only arming; FairValue.bots_fair; BookBots."""
 from types import SimpleNamespace as NS
 
-from optisim.strategies.fv_engine import BookBots, Bot625Taker, FairValue
+from optisim.strategies.fv_engine import BookBots, Bot625Taker, FairValue, FVEngine
 
 
 def lv(*pv):
@@ -102,6 +102,83 @@ def test_bookbots_infers_bot_quotes():
     # someone else's 95 lots: ignored
     b.update("MU", bk([(9.99, 75), (9.97, 95)], [(10.01, 300), (10.02, 200)]), [], 4)
     assert b.px[("MU", 200, "bid")] == 9.99 and b.age_ms("MU", "bid", 9.97, 4_000_000) == 4.0 - 4e-6
+
+
+def test_trade_tick_deque_mutation_retries_then_keeps_625_signal():
+    f = FairValue()
+    f.setup({}, ("MU",))
+    current_book = bk([(9.99, 300), (9.98, 200)], [(10.01, 300), (10.02, 200)])
+    errors = []
+    polls = []
+
+    def poll(inst):
+        polls.append(inst)
+        if errors:
+            raise errors.pop()
+        return []
+
+    ex = NS(poll_new_trade_ticks=poll, get_last_price_book=lambda inst: current_book)
+    f.update(ex, 0)
+    errors.extend([RuntimeError("deque mutated during iteration")] * 2)
+    current_book = bk([(9.80, 20)], [(9.90, 125), (10.01, 300), (10.02, 200)])
+    assert f.update(ex, 1)
+    state = ctx([(9.90, 125)], [(9.80, 20)], now=1)
+    state.fv_bots = f.bots_fair
+    assert polls == ["MU"] * 4
+    assert [o.side for o in make().opportunities(state)] == ["bid"]
+
+
+def test_trade_tick_deque_mutation_exhaustion_skips_orders_then_recovers():
+    engine = FVEngine(modules=[make()], position_limit=90)
+    now = 0
+    book = bk([(9.99, 300), (9.98, 200)], [(10.01, 300), (10.02, 200)])
+    sent = []
+
+    def insert(inst, **order):
+        sent.append((inst, order))
+        return NS(success=True, order_id=1)
+
+    ex = NS(poll_new_trade_ticks=lambda inst: [], get_last_price_book=lambda inst: book,
+            sim_time_ns=lambda: now, get_positions=lambda: {}, get_outstanding_orders=lambda inst: {},
+            get_instruments=lambda: {"MU": NS(instrument_type="STOCK", tick_size=.01)},
+            poll_new_trades=lambda inst: [], insert_order=insert)
+    engine.on_tick(ex)
+    assert not sent
+    seen_book = engine.fair._seen_book["MU"]
+    polls = []
+
+    def poll(inst):
+        polls.append(inst)
+        if inst == "MU":
+            raise RuntimeError("deque mutated during iteration")
+        return []
+
+    ex.poll_new_trade_ticks = poll
+    book = bk([(9.80, 20)], [(9.90, 125), (10.01, 300), (10.02, 200)])
+    now += 1
+    engine.on_tick(ex)
+    assert polls.count("MU") == 3 and not sent
+    assert engine.fair._seen_book["MU"] is seen_book
+    ex.poll_new_trade_ticks = lambda inst: []
+    now += 1
+    engine.on_tick(ex)
+    assert engine.fair._seen_book["MU"] is book
+    assert [(inst, order["side"], order["order_type"]) for inst, order in sent] == [("MU", "bid", "ioc")]
+
+
+def test_trade_tick_other_runtime_error_propagates():
+    f = FairValue()
+    f.setup({}, ("MU",))
+
+    def poll(inst):
+        raise RuntimeError("unexpected client error")
+
+    try:
+        f.update(NS(poll_new_trade_ticks=poll), 0)
+    except RuntimeError as exc:
+        assert str(exc) == "unexpected client error"
+    else:
+        raise AssertionError("unrelated poll errors must propagate")
 
 
 if __name__ == "__main__":

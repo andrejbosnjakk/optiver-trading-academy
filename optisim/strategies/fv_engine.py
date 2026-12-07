@@ -740,18 +740,29 @@ class FairValue:
         self.cash, self.mult = (etf.etf_cash_comp, etf.etf_multiplier) if etf else (0.0, 1.0)
 
     def update(self, exchange, now=None):
+        """Return False if a transient live-client collision prevents a complete pass."""
         self._cache = {}
         if self.bb is not None:
             for x in self.bb.near:
-                ticks = exchange.poll_new_trade_ticks(x)
+                for _ in range(3):
+                    try:
+                        ticks = exchange.poll_new_trade_ticks(x)
+                    except RuntimeError as exc:
+                        if str(exc) != "deque mutated during iteration":
+                            raise
+                        # The client commits the poll cursor only after copying the deque.
+                    else:
+                        break
+                else:
+                    return False
                 book = exchange.get_last_price_book(x)
                 if book is not self._seen_book.get(x) or ticks:
                     self._seen_book[x] = book
                     self.bb.update(x, book, ticks, now if now is not None else time.time_ns())
-            return
+            return True
         feed = getattr(exchange, "_i", None)
         if feed is None or not hasattr(feed, "poll_new_orders"):
-            return
+            return True
         for x, sizes in self.sizes.items():
             track = self.inv_skew is not None and sizes == (100, 150)     # index futures makers
             rest = self.resting.get(x)
@@ -775,6 +786,7 @@ class FairValue:
                         del self._mk[o.order_id]
                     else:
                         self._mk[o.order_id] = (inst, side, o.volume)
+        return True
 
     def inv_shift(self, iid):
         """Predicted makers' quote shift from their inventory (0 without idx_inv_skew or for the ETF)."""
@@ -1792,12 +1804,16 @@ class FVEngine:
                  keep_fill_log=False, idx_offset_hl=30.0, idx_room="band", idx_inv_skew=None, bandit_hl=10.0,
                  drop_duals="ASML_DUAL:8,SAP_DUAL:12", fair_drop_625=True, fair_source="books", risk_cap=85.0,
                  taker_stocks=None, taker_position_cap=None,
+                 taker_arm_after_s=None, taker_request_reserve=0, taker_rank_value=False,
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
 
         taker_stocks and taker_position_cap: enable a guarded 625-taker configuration explicitly.
+        taker_arm_after_s overrides the taker's detection-only start. taker_request_reserve keeps
+        rolling-second slots free of routine quotes. taker_rank_value reorders competing 625 takes
+        among themselves by executable displayed lots and edge less 0.002 per lot.
         A hedged-limit notice pauses the taker for settlement, then unquarantined stocks resume.
         Reported taker stocks remain reduction-only, and an unattributed notice lowers the resumed cap.
         band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
@@ -1862,10 +1878,23 @@ class FVEngine:
         self.taker_position_cap = taker_position_cap
         self.taker_stocks = (tuple(s.strip() for s in taker_stocks.split(",") if s.strip())
                              if isinstance(taker_stocks, str) else taker_stocks)
+        if (type(taker_request_reserve) is not int or taker_request_reserve < 0
+                or taker_request_reserve >= max(1, max_actions_per_s)):
+            raise ValueError("taker_request_reserve must be a nonnegative integer below max_actions_per_s")
+        self.taker_request_reserve = taker_request_reserve
+        self.taker_rank_value = taker_rank_value
+        if taker_arm_after_s is not None and (not math.isfinite(taker_arm_after_s) or taker_arm_after_s < 0):
+            raise ValueError("taker_arm_after_s must be finite and nonnegative")
         if self.taker_stocks is not None:
             for module in self.modules:
                 if module.name == Bot625Taker.name:
                     module.stocks_arg = self.taker_stocks
+        if taker_arm_after_s is not None:
+            for module in self.modules:
+                if module.name == Bot625Taker.name:
+                    module.arm_ns = int(taker_arm_after_s * 1e9)
+                    module.armed = module.arm_ns == 0
+                    module.arm_at = None
         self._option_strategies = {m.name: m for m in modules if isinstance(m, _OptionStrategy)}
         self.option_mm = self._option_strategies.get("option_mm")
         self._option_hedge_targets = {}
@@ -2117,6 +2146,18 @@ class FVEngine:
         self._pc = None
         return fn(*args, **kw)
 
+    def _routine_quote_room(self, now, actions=1):
+        reserve = self.taker_request_reserve
+        if not reserve:
+            return True
+        if self._used(now) + actions > self.budget:
+            return False
+        rolling = getattr(self._ex, "rolling_rate_available", None)
+        available = self.budget - len(self._sent)
+        if rolling is not None:
+            available = min(available, rolling())
+        return available >= reserve + actions
+
     def _positions(self):
         """get_positions(), cached within a pass; dropped after every order action and fill check."""
         if self._pc is None:
@@ -2330,7 +2371,8 @@ class FVEngine:
         if self.option_valuation is not None and not self._option_strategies:
             observer = self.option_valuation
             observer.snapshot(Ctx(exchange, self.defs, observer.inputs, now))
-        self.fair.update(exchange, now)
+        if self.fair.update(exchange, now) is False:
+            return
         self._process_fills(exchange, self.names)
         if self._option_strategies:
             ctx = Ctx(exchange, self.defs, self.names, now)
@@ -2643,6 +2685,24 @@ class FVEngine:
                       if o.side == side and oid != quote)
         return max(0, held - working)
 
+    def _taker_displayed_value(self, o, ctx):
+        inst, side = o.instrument, o.side
+        size = min(o.size, int(self._capacity(inst, side)), self._taker_trial_room(inst, side))
+        size = self._exposure().room(inst, side, size)
+        book = ctx.books.get(inst)
+        fair = getattr(o, "meta", {}).get("fair")
+        if size <= 0 or book is None or fair is None:
+            return 0.0
+        sign = 1 if side == "bid" else -1
+        value = 0.0
+        for level in book.asks if sign == 1 else book.bids:
+            if sign * (level.price - o.price) > 1e-9 or size <= 0:
+                break
+            lots = min(size, level.volume)
+            value += lots * (sign * (fair - level.price) - 0.002)
+            size -= lots
+        return value
+
     def _takes(self, exchange, ctx, opps):
         mods = {m.name: m for m in self.modules}
         ranked = []
@@ -2664,6 +2724,12 @@ class FVEngine:
                     and self._exit_lots(m, o.instrument, o.side) > 0:
                 ranked.append((o, self._exit_lots(m, o.instrument, o.side)))   # exit only, capped at the position
         ranked.sort(key=lambda item: (not item[0].close_only, -self._take_priority(*item, ctx)))
+        if self.taker_rank_value:
+            slots = [i for i, (o, _) in enumerate(ranked) if o.module == Bot625Taker.name and not o.close_only]
+            if len(slots) > 1:
+                takes = sorted((ranked[i] for i in slots), key=lambda item: -self._taker_displayed_value(item[0], ctx))
+                for i, take in zip(slots, takes):
+                    ranked[i] = take
 
         def skip(o, why):            # bot625_taker logs every detection it did not act on, with the reason
             cb = getattr(mods[o.module], "on_skip", None)
@@ -2935,14 +3001,16 @@ class FVEngine:
             if oid and cur is None:
                 del self._quotes[(inst, side)]
                 oid = None
-            size = hard = 0
+            size = hard = risk_size = 0
             if o is not None:
                 hard = int(self._capacity(inst, side, replacing_quote=True))
                 if o.close_only:
                     hard = min(hard, self._close_room(o, replacing=True))
+                risk_size = hard
                 size = min(o.size, hard)
                 if o.band:
-                    size = min(size, int(self._band_room(inst, side, now)))
+                    risk_size = min(risk_size, int(self._band_room(inst, side, now)))
+                    size = min(size, risk_size)
                 for h, r in (o.plans[0] if o.plans else []):
                     hedge_side = "ask" if (r > 0) == (side == "bid") else "bid"
                     if o.module == "option_mm":
@@ -2950,7 +3018,8 @@ class FVEngine:
                         room = self._option_hedge_room(h, hedge_side) - reserved[h, hedge_side] + old
                     else:
                         room = self._capacity(h, hedge_side)
-                    size = min(size, int(room / abs(r)))
+                    risk_size = min(risk_size, int(room / abs(r)))
+                    size = min(size, risk_size)
                     if o.module == "option_mm":
                         reserved[h, hedge_side] += max(0, size * abs(r) - old)
             if size < 1:
@@ -2971,6 +3040,8 @@ class FVEngine:
                     self._quotes.pop((inst, side), None)
                     continue
                 if size != cur.volume:
+                    if cur.volume <= risk_size and not self._routine_quote_room(now):
+                        continue
                     if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
                         if not can_add or (self.prioritize_actions and cur.volume >= max(1, size // 2)):
                             continue
@@ -2989,8 +3060,20 @@ class FVEngine:
                         batch.amend(inst, order_id=oid, volume=size)
                         if oid in self._quote_left:   # amend sets the remaining volume
                             self._quote_left[oid] = size
+                    elif self.taker_request_reserve and cur.volume > risk_size:
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=oid)
                 continue
-            if not can_add:
+            if self.taker_request_reserve and cur and (cur.volume > risk_size or exposure.over_limit(inst, side)):
+                self._sent.append(now)
+                batch.delete(inst, order_id=oid)
+                continue
+            if not can_add or not self._routine_quote_room(now, actions=2 if cur else 1):
+                if self.taker_request_reserve and cur and not o.close_only:
+                    old_edge = o.edge + (cur.price - o.price) * (1 if side == "ask" else -1)
+                    if old_edge < -1e-9:
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=oid)
                 continue
             if o.module == "option_mm" and self.option_mm.max_quote_sides is not None:
                 if (inst, side) not in option_working and len(option_working) >= self.option_mm.max_quote_sides:

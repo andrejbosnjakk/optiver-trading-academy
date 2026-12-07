@@ -216,7 +216,7 @@ class _Batch:
                                   (time.perf_counter() - t0) * 1e3, trig)
             p.resp = r if r is not None else Refused(err)
             if action == "insert" and err is None and otype == "limit":
-                self.s._inflight[oid] = (inst, side, price, time.time_ns())
+                self.s._inflight[oid] = (inst, side, price, _clock(self.s._ex))
         self.items = []
         self.added = {}
         self.prices = []
@@ -227,6 +227,7 @@ BURST_MS = 250                      # spreading window
 BURST_FRAC = 0.3                    # at most this share of the per-second budget inside any BURST_MS
 INFLIGHT_MS = 300                   # an insert's order update arrives within ~25 ms (call_ms p99 live)
 RECONNECT_REQUESTS = 3              # login + book subscriptions sent by connect()
+EXCHANGE_REQUEST_LIMIT = 25
 
 PRICE_LIMIT_MARGIN = 0.9            # we don't know the exchange's reference price exactly (mid vs last trade)
 DEFAULT_PRICE_CHANGE_LIMIT = (5.0, 0.10)
@@ -297,13 +298,19 @@ class SafeExchange:
         return p
 
     # ---- checks ----
-    def rate_available(self):
+    def rolling_rate_available(self, limit=None):
         now = _clock(self._ex)
         while self._sent and self._sent[0] <= now - 1_000_000_000:
             self._sent.popleft()
         cap = self._g.max_actions_per_s
+        return (cap if limit is None else limit) - len(self._sent)
+
+    def rate_available(self):
+        rolling = self.rolling_rate_available()
+        now = _clock(self._ex)
+        cap = self._g.max_actions_per_s
         burst = sum(1 for t in self._sent if t > now - BURST_MS * 1_000_000)
-        return min(cap - len(self._sent), math.ceil(BURST_FRAC * cap) - burst)
+        return min(rolling, math.ceil(BURST_FRAC * cap) - burst)
 
     @property
     def hedged_breach_count(self):
@@ -332,7 +339,7 @@ class SafeExchange:
         """The exchange rejects (and may disconnect on) an order that would trade with our own order:
         resting ones, inserts whose order update has not arrived yet, and inserts in this batch."""
         outstanding = self._ex.get_outstanding_orders(instrument_id)
-        now = time.time_ns()
+        now = _clock(self._ex)
         # until the order update arrives, or INFLIGHT_MS: an order that filled completely never shows up as
         # outstanding (live 4 Dec: a 2 s wait blocked the hedges of fully filled quotes 8,500 times)
         for oid, v in list(self._inflight.items()):
@@ -374,7 +381,7 @@ class SafeExchange:
                 order_id = r.order_id
             ok = err is None
             if ok and action == "insert" and order_type == "limit":
-                self._inflight[order_id] = (instrument_id, side, price, time.time_ns())
+                self._inflight[order_id] = (instrument_id, side, price, _clock(self._ex))
         else:
             r, ok = None, False
         self._g._log_action(sent_ns, action, instrument_id, order_id, side, price, volume, order_type, ok, err,
@@ -720,12 +727,14 @@ class Guard:
         """Reconnect with a fresh client. Blacklisted -> stop for good (retrying cannot help and may
         extend the ban); other failures -> retry with backoff 1, 2, 4 ... 30 s."""
         now = time.time_ns()
-        if now < self._next_reconnect_ns:
+        if (now < self._next_reconnect_ns
+                or self.safe.rolling_rate_available(EXCHANGE_REQUEST_LIMIT) < RECONNECT_REQUESTS):
             return None
         new = self.exchange_factory() if self.exchange_factory else old
         try:
             new.connect()
         except Exception as e:
+            self.safe.count_requests(RECONNECT_REQUESTS)
             msg = f"{type(e).__name__}: {e}"
             if any(k in msg.lower() for k in BLACKLIST_WORDS):
                 self._event(old, "blacklisted", msg + " -- not retrying")
