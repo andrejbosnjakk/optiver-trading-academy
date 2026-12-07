@@ -452,7 +452,8 @@ class _LimitHandler(logging.Handler):
                 sections = re.split(r"^\[(\w+)\][ \t]*\r?$", msg, flags=re.M)
                 reported = frozenset(row[0] for name, body in zip(sections[1::2], sections[2::2])
                                      if name == "per_underlying_hedged" for row in self.LINE.findall(body))
-                self.g._hedged_reports.append(reported)
+                exchange = self.g.exchange
+                self.g._hedged_reports.append((_clock(exchange) if exchange is not None else None, reported))
             try:
                 pos = {k: v for k, v in self.g.exchange.get_positions().items() if v} if self.g.exchange else {}
             except Exception:

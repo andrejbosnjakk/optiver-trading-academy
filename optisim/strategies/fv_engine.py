@@ -43,7 +43,9 @@ def _type(inst):
 
 
 HEDGED_LIMIT = 90
-TAKER_UNATTRIBUTED_CAP = 45
+TAKER_RECOVERY_CAP = 45
+TAKER_CAP_NS = 5_000_000_000
+TAKER_REPEAT_NS = 30_000_000_000
 ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625}
 
 
@@ -1815,7 +1817,7 @@ class FVEngine:
         rolling-second slots free of routine quotes. taker_rank_value reorders competing 625 takes
         among themselves by executable displayed lots and edge less 0.002 per lot.
         A hedged-limit notice pauses the taker for settlement, then unquarantined stocks resume.
-        Reported taker stocks remain reduction-only, and an unattributed notice lowers the resumed cap.
+        Reported taker stocks have a temporary cap; unattributed notices temporarily cap all stocks.
         band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
         is left alone while |delta| <= hi; beyond it, it is hedged back to lo, spread over X / X_DUAL by
         their room. Without a band every residual >= 1 lot is hedged (per-fill hedges + reconciliation).
@@ -1932,8 +1934,8 @@ class FVEngine:
         self._taker_sent = deque()           # bot625_taker IOC send times (last 5 s)
         self._taker_breaches_seen = 0
         self._taker_pause_until = 0
-        self._taker_quarantined = set()
-        self._taker_unattributed_notice = False
+        self._taker_cap_until = {}         # stock, or None for unattributed notices -> cap deadline
+        self._taker_last_report = {}
         self._taker_ioc_until = {}           # stock -> time to allow its last IOC fill to settle
 
     # ---- bookkeeping ----
@@ -2442,24 +2444,32 @@ class FVEngine:
             self._taker_pause_until = now + self.hedge_wait_ns
             self._ex.log_taker_recovery("taker_cooldown",
                                        f"{len(reports)} notice(s); settlement pause {self.hedge_wait_ns / 1e6:g}ms")
-            for reported in reports:
-                named = reported & eligible
-                newly_quarantined = named - self._taker_quarantined
-                if newly_quarantined:
-                    self._taker_quarantined.update(newly_quarantined)
-                    self._ex.log_taker_recovery("taker_quarantine",
-                                               f"reported stocks: {','.join(sorted(newly_quarantined))}")
-                if not named and not self._taker_unattributed_notice:
-                    self._taker_unattributed_notice = True
-                    self._ex.log_taker_recovery("taker_cap", f"no eligible reported stock; resumed cap {self._resumed_taker_cap()}")
+            for received, reported in reports:
+                recognized = reported & self.defs.keys()
+                stocks = sorted(recognized & eligible)
+                if recognized and not stocks:
+                    self._ex.log_taker_recovery("taker_notice",
+                                               f"recognized non-taker: {','.join(sorted(recognized))}; settlement only")
+                    continue
+                received = now if received is None else min(received, now)
+                for stock in stocks or [None]:
+                    previous = self._taker_last_report.get(stock)
+                    repeat = previous is not None and 0 <= received - previous <= TAKER_REPEAT_NS
+                    cap_ns = TAKER_REPEAT_NS if repeat else TAKER_CAP_NS
+                    deadline = max(self._taker_cap_until.get(stock, 0), self._taker_pause_until + cap_ns)
+                    self._taker_last_report[stock] = received
+                    self._taker_cap_until[stock] = deadline
+                    label = f"reported stock {stock}" if stock is not None else "unattributed; all taker stocks"
+                    cap = min(self.taker_position_cap, TAKER_RECOVERY_CAP)
+                    self._ex.log_taker_recovery("taker_cap", f"{label}; cap {cap} until {deadline} ns")
         elif self._taker_pause_until and now >= self._taker_pause_until:
             self._taker_pause_until = 0
-            self._ex.log_taker_recovery("taker_resume", f"unquarantined stocks; cap {self._resumed_taker_cap()}")
-
-    def _resumed_taker_cap(self):
-        if self._taker_unattributed_notice:
-            return min(self.taker_position_cap, TAKER_UNATTRIBUTED_CAP)
-        return self.taker_position_cap
+            self._ex.log_taker_recovery("taker_resume", "settlement complete; temporary caps still apply")
+        for stock, deadline in list(self._taker_cap_until.items()):
+            if now >= deadline:
+                del self._taker_cap_until[stock]
+                label = f"reported stock {stock}" if stock is not None else "unattributed; all taker stocks"
+                self._ex.log_taker_recovery("taker_cap_released", label)
 
     def _taker_trial_room(self, inst, side):
         if self.taker_position_cap is None:
@@ -2467,16 +2477,21 @@ class FVEngine:
         sign = 1 if side == "bid" else -1
         now = now_ns(self._ex)
         self._update_taker_recovery(now)
-        cap = self._resumed_taker_cap()
+        cap = self.taker_position_cap
         if self._taker_breaches_seen:
             if now < self._taker_pause_until:
                 return 0
+            if inst in self._taker_cap_until or None in self._taker_cap_until:
+                cap = min(cap, TAKER_RECOVERY_CAP)
             pos = self._ex.get_positions().get(inst, 0)
-            if inst in self._taker_quarantined or abs(pos) > cap:
+            if abs(pos) > cap:
                 if now < self._taker_ioc_until.get(inst, 0):
                     return 0
                 outstanding = sum(o.volume for o in self._ex.get_outstanding_orders(inst).values() if o.side == side)
                 return max(0, -sign * pos - outstanding)
+            if cap < self.taker_position_cap:
+                outstanding = sum(o.volume for o in self._ex.get_outstanding_orders(inst).values() if o.side == side)
+                return max(0, cap - sign * pos - outstanding)
             return max(0, cap - sign * pos)
         pos = self._positions().get(inst, 0) * sign
         return max(0, cap - pos)
@@ -2807,6 +2822,9 @@ class FVEngine:
                     if s >= 1:
                         plan_ok, size = plan, s
                         break
+            if plan_ok is not None and size >= 1 and o.module == Bot625Taker.name:
+                # A notice can arrive while sizing. Refresh immediately before reserving and sending.
+                size = min(size, self._taker_trial_room(o.instrument, o.side))
             if plan_ok is None or size < 1:
                 skip(o, "limit")
                 continue
