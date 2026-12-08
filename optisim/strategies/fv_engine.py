@@ -44,10 +44,15 @@ def _type(inst):
 
 HEDGED_LIMIT = 90
 TAKER_RECOVERY_CAP = 45
+TAKER_STARVED_NS = 250_000_000        # options stay off this long after a 625 detection lacked budget
 TAKER_CAP_NS = 5_000_000_000
 TAKER_REPEAT_NS = 30_000_000_000
 MU_UBER_LIMIT = 95
 MU_UBER_STOCKS = ("MU", "UBER")
+# per_underlying_hedged for standalone stocks: value_A = pos_A + beta * (mid_B / mid_A) * pos_B, fitted on the
+# exchange's notices (runs/latest_20261206/deploy18_delta_audit.py): MU-UBER 13 notices (0.81), PLTR-SNDK the 7
+# logs19 notices (1.0974, all within 0.2 lots). The pre-trade limit keeps |value_A| <= 95 on the worst case.
+SHARED_LIMIT_PAIRS = {"MU": ("UBER", 0.81), "PLTR": ("SNDK", 1.0974)}
 ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625}
 
 
@@ -95,33 +100,73 @@ class _HedgedExposure:
             bounds[stock] = bounds.get(stock, 0.0) + sign * weight * volume
 
 
+IOC_FENCE_NS = 5_000_000              # after an IOC's reply, wait this long for its fills to be applied
+IOC_WATCH_NS = 500_000_000            # keep checking a released IOC this long for a late fill
+IOC_FENCE_MAX_NS = 200_000_000        # the old fixed hold
+
+
 class _TakerPending:
-    """Track IOC fills and working orders for the explicitly guarded taker stocks."""
+    """Track IOC fills and working orders for the explicitly guarded taker stocks.
 
-    def __init__(self):
-        self.orders = []
+    An IOC's unfilled remainder stays reserved until its outcome is known. The live insert call returns after
+    the exchange has matched the IOC, and its own fills arrive on the same exec connection (logs19: of the
+    1,890 partial or zero-fill IOCs held the full 200 ms, none got a later fill). So a replied IOC is resolved
+    at the first execution-loop snapshot at least fence_ns after the reply: filled lots are in the positions,
+    the rest is released. A fill that still arrives after release (watched for IOC_WATCH_NS) is logged and
+    doubles the fence, up to the old deadline. An unanswered send (no reply) keeps the deadline."""
 
-    def reserve(self, stock, side, volume, order_id, deadline):
-        self.orders.append((stock, side, volume, order_id, deadline))
+    def __init__(self, fence_ns=IOC_FENCE_NS):
+        self.orders = []                 # (stock, side, requested, oid, deadline, replied_ns, sent_ns)
+        self.fence_ns = fence_ns
+        self.watch = []                  # (stock, oid, filled at release, watch until, release ns)
+        self.resolution_ns = []          # send -> release (or -> last fill), per IOC with a known outcome
+        self.late_fills = 0
+        self.expired = 0
+
+    def reserve(self, stock, side, volume, order_id, deadline, replied_ns=None, sent_ns=None):
+        self.orders.append((stock, side, volume, order_id, deadline, replied_ns, sent_ns))
+
+    def needs_trades(self):
+        return bool(self.orders or self.watch)
 
     def bounds(self, positions, working, trades, now, log):
         totals = defaultdict(int)
         for stock, history in trades.items():
             for trade in history:
                 totals[stock, trade.order_id] += trade.volume
+        watch = []
+        for stock, oid, filled, until, released in self.watch:
+            if stock in trades and totals[stock, oid] > filled:
+                self.late_fills += 1
+                late = now - released + self.fence_ns
+                self.fence_ns = min(2 * max(self.fence_ns, late), IOC_FENCE_MAX_NS)
+                log("taker_ioc_late_fill", f"{stock} order {oid}: {totals[stock, oid] - filled} lots after release; "
+                                           f"fence now {self.fence_ns / 1e6:.0f} ms")
+            elif now < until:
+                watch.append((stock, oid, filled, until, released))
         pending = []
         extra = defaultdict(int)
-        for stock, side, requested, oid, deadline in self.orders:
-            unfilled = max(0, requested - totals[stock, oid])
+        for stock, side, requested, oid, deadline, replied, sent in self.orders:
+            filled = totals[stock, oid]
+            unfilled = max(0, requested - filled)
             if not unfilled:
+                if sent is not None:
+                    self.resolution_ns.append(max(0, now - sent))
+                continue
+            if replied is not None and now >= replied + self.fence_ns:
+                if sent is not None:
+                    self.resolution_ns.append(max(0, now - sent))
+                watch.append((stock, oid, filled, now + IOC_WATCH_NS, now))
                 continue
             if now >= deadline:
+                self.expired += 1
                 log("taker_ioc_expired", f"{stock} {side} order {oid}; {unfilled} lots unconfirmed")
                 continue
-            pending.append((stock, side, requested, oid, deadline))
+            pending.append((stock, side, requested, oid, deadline, replied, sent))
             seen = working[stock].get(oid)
             extra[stock, side] += max(0, unfilled - (seen.volume if seen and seen.side == side else 0))
         self.orders = pending
+        self.watch = watch
         bounds = {}
         for stock, orders in working.items():
             pos = positions.get(stock, 0)
@@ -129,6 +174,15 @@ class _TakerPending:
             high = pos + extra[stock, "bid"] + sum(o.volume for o in orders.values() if o.side == "bid")
             bounds[stock] = (pos, low, high)
         return bounds
+
+
+class _CountingDeque(deque):
+    """The engine's send times; .total counts every append (the deque itself drops old entries)."""
+    total = 0
+
+    def append(self, x):
+        self.total += 1
+        super().append(x)
 
 
 def _taker_book_mid(book):
@@ -1856,6 +1910,7 @@ class FVEngine:
                  taker_stocks=None, taker_position_cap=None,
                  taker_arm_after_s=None, taker_request_reserve=0, taker_rank_value=False,
                  mu_uber_shared_cap=False, allow_live_sap_taker=False, taker_sndk_cap=None,
+                 pltr_sndk_shared_cap=False, option_budget_per_s=None, timing=False, fast_taker=False,
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
@@ -1868,6 +1923,14 @@ class FVEngine:
         mu_uber_shared_cap enables the modeled shared ±95 limit for MU/UBER. Unconfirmed IOC
         volume remains reserved through hedge_wait_ms and needs a fresh execution-loop snapshot
         to expire. allow_live_sap_taker and taker_sndk_cap are separate live whitelist opt-ins.
+        pltr_sndk_shared_cap: the fitted PLTR-SNDK limit (SHARED_LIMIT_PAIRS) instead of taker_sndk_cap and the
+        precautionary SNDK cap on PLTR notices; enables SNDK live.
+        option_budget_per_s: option_mm / option_take may use at most this many requests per rolling second, and
+        none while 625-taker detections are waiting for budget (option hedges are not limited).
+        timing: record the CPU time of each part of a pass and pass start -> first 625 IOC send (timing_summary()).
+        fast_taker: right after the fair update, before fills, hedges, other modules, quote ranking and logging,
+        detect 625 opportunities on a context of the taker stocks only and send their IOCs (risk checks unchanged);
+        the rest of the pass follows.
         A hedged-limit notice pauses the taker for settlement, then unquarantined stocks resume.
         Reported taker stocks have a temporary cap; unattributed notices temporarily cap all stocks.
         band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
@@ -1935,6 +1998,16 @@ class FVEngine:
         self.taker_sndk_cap = taker_sndk_cap
         self.allow_live_sap_taker = allow_live_sap_taker
         self.mu_uber_shared_cap = mu_uber_shared_cap
+        self.pltr_sndk_shared_cap = pltr_sndk_shared_cap
+        self._shared_pair = {}               # stock -> (primary, linked, beta) of its modelled shared limit
+        self.option_budget_per_s = option_budget_per_s
+        self._timing = defaultdict(list) if timing else None
+        self.fast_taker = fast_taker
+        self._fast_names = None
+        self._pass_t0 = None
+        self._option_sent = deque()
+        self._option_insts = set()
+        self._taker_starved_until = 0        # a 625 detection was skipped for budget: options wait
         self._taker_risk_stocks = ()
         self._taker_pending = _TakerPending()
         self._taker_risk_snapshot = None
@@ -1968,7 +2041,7 @@ class FVEngine:
         self.hedge_wait_ns = int(hedge_wait_ms * 1e6)
         self.delta_limit = delta_limit     # cap on stocks alone in their delta group (TSLA, NVDA, AAPL):
                                            # |delta| >= 100 for 10 s is a penalty and nothing offsets them
-        self._sent = deque()
+        self._sent = _CountingDeque()
         self._recent_quote_flow = defaultdict(lambda: deque(maxlen=256))
         self._quote_opportunity_value = 0.0
         self.owed = defaultdict(float)       # instrument -> lots still to trade for hedges (signed)
@@ -2002,7 +2075,7 @@ class FVEngine:
     def _setup(self, exchange):
         if not hasattr(exchange, "sim_time_ns") and any(m.name == Bot625Taker.name for m in self.modules):
             allowed = set(Bot625Taker.STOCKS) - {"SNDK"}
-            if self.taker_sndk_cap is not None:
+            if self.taker_sndk_cap is not None or self.pltr_sndk_shared_cap:
                 allowed.add("SNDK")
             if self.allow_live_sap_taker:
                 allowed.add("SAP")
@@ -2055,12 +2128,22 @@ class FVEngine:
         taker = [s for m in self.modules if isinstance(m, Bot625Taker) for s in m.stocks]
         self.fair.setup(self.defs, needed | set(taker), self.index_weights, ages=taker)
         self._mods = {m.name: m for m in self.modules}
+        self._option_insts = {n for n, d in self.defs.items() if _type(d) in ("STOCK_OPTION", "INDEX_OPTION")}
         taker = self._mods.get(Bot625Taker.name)
         if taker is not None:
             if self.mu_uber_shared_cap and not set(MU_UBER_STOCKS) <= set(taker.stocks):
                 raise ValueError("mu_uber_shared_cap requires both MU and UBER")
+            if self.pltr_sndk_shared_cap and not {"PLTR", "SNDK"} <= set(taker.stocks):
+                raise ValueError("pltr_sndk_shared_cap requires both PLTR and SNDK")
             risk_stocks = list(MU_UBER_STOCKS) if self.mu_uber_shared_cap else []
-            if self.taker_sndk_cap is not None and "SNDK" in taker.stocks:
+            pairs = (["MU"] if self.mu_uber_shared_cap else []) + (["PLTR"] if self.pltr_sndk_shared_cap else [])
+            for primary in pairs:
+                linked, beta = SHARED_LIMIT_PAIRS[primary]
+                for stock in (primary, linked):
+                    self._shared_pair[stock] = (primary, linked, beta)
+                    if stock not in risk_stocks:
+                        risk_stocks.append(stock)
+            if self.taker_sndk_cap is not None and "SNDK" in taker.stocks and "SNDK" not in risk_stocks:
                 risk_stocks.append("SNDK")
             self._taker_risk_stocks = tuple(risk_stocks)
             if risk_stocks and self.taker_position_cap is None:
@@ -2228,6 +2311,22 @@ class FVEngine:
         self._sent.append(now_ns(exchange))
         self._pc = None
         return fn(*args, **kw)
+
+    def _count_option_requests(self, mark):
+        now = now_ns(self._ex)
+        for _ in range(self._sent.total - mark):
+            self._option_sent.append(now)
+
+    def _option_budget(self, now):
+        """Requests option_mm / option_take may still send now: the idle budget only, at most
+        option_budget_per_s per rolling second and none while 625 detections wait for budget."""
+        if self.option_budget_per_s is None:
+            return self.budget
+        if now < self._taker_starved_until:
+            return 0
+        while self._option_sent and self._option_sent[0] <= now - 1_000_000_000:
+            self._option_sent.popleft()
+        return self.option_budget_per_s - len(self._option_sent)
 
     def _routine_quote_room(self, now, actions=1):
         reserve = self.taker_request_reserve
@@ -2443,7 +2542,28 @@ class FVEngine:
             self.owed[ref] += adjustment
 
     # ---- main ----
+    def _lap(self, name):
+        """timing: CPU time since the previous lap of this pass, under name."""
+        t = time.perf_counter_ns()
+        self._timing[name].append(t - self._lap_t)
+        self._lap_t = t
+
+    def timing_summary(self):
+        if not self._timing:
+            return None
+        out = {}
+        total = sum(sum(v) for k, v in self._timing.items() if not k.startswith("@"))
+        for k, v in sorted(self._timing.items()):
+            v = sorted(v)
+            q = lambda f: round(v[min(len(v) - 1, int(f * len(v)))] / 1e3, 1)
+            out[k] = dict(n=len(v), mean_us=round(sum(v) / len(v) / 1e3, 1), p50_us=q(.5), p99_us=q(.99),
+                          share=None if k.startswith("@") else round(sum(v) / total, 3))
+        return out
+
     def on_tick(self, exchange):
+        if self._timing is not None:
+            self._pass_t0 = self._lap_t = time.perf_counter_ns()
+            self._ioc_lapped = False
         self._ex = exchange
         self._pc = None
         self._taker_risk_snapshot = None
@@ -2455,9 +2575,21 @@ class FVEngine:
         if self.option_valuation is not None and not self._option_strategies:
             observer = self.option_valuation
             observer.snapshot(Ctx(exchange, self.defs, observer.inputs, now))
+        if self._timing is not None:
+            self._lap("recovery")
         if self.fair.update(exchange, now) is False:
             return
+        if self._timing is not None:
+            self._lap("fair")
+        fast = self.fast_taker and Bot625Taker.name in self._mods
+        if fast:
+            self._hedged_exposure = None
+            self._fast_takes(exchange, now)
+            if self._timing is not None:
+                self._lap("fast_taker")
         self._process_fills(exchange, self.names)
+        if self._timing is not None:
+            self._lap("fills")
         if self._option_strategies:
             ctx = Ctx(exchange, self.defs, self.names, now)
             self._update_option_hedges(ctx)
@@ -2485,9 +2617,21 @@ class FVEngine:
         ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
         ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         self._ctx = ctx
-        self._hedged_exposure = None
+        if not fast:
+            self._hedged_exposure = None     # the fast path's keeps its IOC reservations for this pass
+        if self._timing is not None:
+            self._lap("groups_ctx")
         self._send_hedges(exchange, ctx, now)
-        opps = [o for m in self.modules if m is not self.option_mm for o in m.opportunities(ctx)]
+        if self._timing is not None:
+            self._lap("hedges")
+            opps = []
+            for m in self.modules:
+                if m is not self.option_mm and not (fast and m.name == Bot625Taker.name):
+                    opps += m.opportunities(ctx)
+                    self._lap("detect_" + m.name)
+        else:
+            opps = [o for m in self.modules if m is not self.option_mm and not (fast and m.name == Bot625Taker.name)
+                    for o in m.opportunities(ctx)]
         quotes = [o for o in opps if o.kind == "quote"]
         option_quotes = []
         used = self._used(now_ns(exchange)) if self.prioritize_actions else None
@@ -2498,7 +2642,11 @@ class FVEngine:
             initial_quotes = self._select_quotes(ctx, quotes + option_quotes)
             self._quote_opportunity_value = max((self._quote_value(ctx, o, for_update=True)
                                                  for o in initial_quotes), default=0.0)
+        if self._timing is not None:
+            self._lap("rank_quotes_pre")
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
+        if self._timing is not None:
+            self._lap("takes")
         quote_ctx = ctx
         if self.prioritize_actions:
             if self._used(now_ns(exchange)) != used:
@@ -2512,8 +2660,44 @@ class FVEngine:
             if self.option_mm.max_quote_sides is not None:
                 self._observe_quote_flow(exchange, quotes, quote_ctx.now)
                 quotes = self._select_quotes(quote_ctx, quotes)
+        if self._timing is not None:
+            self._lap("rank_quotes_post")
         self._maintain_quotes(exchange, quote_ctx, quotes)
+        if self._timing is not None:
+            self._lap("quotes")
         self._slow(now, ctx)
+        if self._timing is not None:
+            self._lap("slow")
+            self._timing["@pass_total"].append(time.perf_counter_ns() - self._pass_t0)
+
+    def _fast_takes(self, exchange, now):
+        """The reaction path: 625 detection on the taker stocks' books only, then the usual sizing and risk
+        checks (_takes), then the IOCs. Everything else in the pass comes after."""
+        taker = self._mods[Bot625Taker.name]
+        if self._fast_names is None:
+            self._fast_names = list(dict.fromkeys(list(taker.stocks) + [n for n in ("OB5X_ETF",) if n in self.defs]))
+        ctx = Ctx(exchange, self.defs, self._fast_names, now)
+        gd = {}
+
+        def gdelta(iid):
+            b = self._grp_of.get(iid)
+            if b is None:
+                return 0.0
+            if b not in gd:
+                gd[b] = self._group_delta(b, now)
+            return gd[b]
+        ctx.gdelta = gdelta
+        ctx.w = lambda iid: self._w(iid, now)
+        ctx.fv_bots = self.fair.bots_fair
+        ctx.in_group = lambda iid: iid in self._grp_of
+        ctx.taker_room = lambda iid, side: min(self._taker_room(iid, side, gdelta), self._taker_trial_room(iid, side))
+        ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
+        ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
+        ctx.fv = lambda iid, c=ctx: self.fair(iid, c, quote=True)
+        ctx.fv_stock = lambda iid, c=ctx: self.fair(iid, c)
+        opps = taker.opportunities(ctx)
+        if opps:
+            self._takes(exchange, ctx, opps)
 
     def _update_taker_recovery(self, now):
         reports_since = getattr(self._ex, "hedged_reports_since", None)
@@ -2529,8 +2713,8 @@ class FVEngine:
             for received, reported in reports:
                 recognized = reported & self.defs.keys()
                 stocks = recognized & eligible
-                if "PLTR" in recognized and "SNDK" in self._taker_risk_stocks:
-                    stocks.add("SNDK")
+                if "PLTR" in recognized and self.taker_sndk_cap is not None and "SNDK" in self._taker_risk_stocks:
+                    stocks.add("SNDK")      # precautionary (no model): the fitted pair limit replaces it
                 if recognized and not stocks:
                     self._ex.log_taker_recovery("taker_notice",
                                                f"recognized non-taker: {','.join(sorted(recognized))}; settlement only")
@@ -2571,7 +2755,7 @@ class FVEngine:
         stocks = self._taker_risk_stocks
         reader = getattr(self._ex, "taker_execution_snapshot", None)
         if reader is not None:
-            snapshot = reader(stocks, bool(self._taker_pending.orders))
+            snapshot = reader(stocks, self._taker_pending.needs_trades())
             if snapshot is None:
                 return None
             stamp, positions, working, books, trades = snapshot
@@ -2600,14 +2784,16 @@ class FVEngine:
         if abs(bounds[inst][0]) > cap:
             cap = 0  # an over-cap position can only reduce to flat
         room = min(room, max(0, cap - sign * bounds[inst][direction]))
-        if inst == "SNDK" or room <= 0:
+        pair = self._shared_pair.get(inst)
+        if pair is None or room <= 0:
             return room
-        mu_mid, uber_mid = (_taker_book_mid(books[s]) for s in MU_UBER_STOCKS)
-        if mu_mid is None or uber_mid is None:
+        primary, linked, beta = pair
+        primary_mid, linked_mid = _taker_book_mid(books[primary]), _taker_book_mid(books[linked])
+        if primary_mid is None or linked_mid is None:
             return 0
-        weight = .81 * uber_mid / mu_mid
-        worst = bounds["MU"][direction] + weight * bounds["UBER"][direction]
-        coefficient = 1.0 if inst == "MU" else weight
+        weight = beta * linked_mid / primary_mid
+        worst = bounds[primary][direction] + weight * bounds[linked][direction]
+        coefficient = 1.0 if inst == primary else weight
         return min(room, max(0, math.floor((MU_UBER_LIMIT - sign * worst) / coefficient + 1e-9)))
 
     def _taker_recovery_room(self, inst, side):
@@ -2664,6 +2850,16 @@ class FVEngine:
         """Off the reaction path (after this pass's actions): markouts, epochs, bandit, stats log."""
         for m in self._slow_mods:
             m.slow(now, ctx)
+        pending = self._taker_pending
+        if pending.resolution_ns and now >= getattr(self, "_next_resolution_log", 0):
+            self._next_resolution_log = now + 60_000_000_000
+            log = getattr(self._ex, "log_taker_recovery", None)
+            if log is not None:
+                times = sorted(pending.resolution_ns)
+                q = lambda f: times[min(len(times) - 1, int(f * len(times)))] / 1e6
+                log("taker_ioc_resolution", f"n {len(times)}; send->release ms p50 {q(.5):.1f} p90 {q(.9):.1f} "
+                                            f"p99 {q(.99):.1f}; late fills {pending.late_fills}; "
+                                            f"expired {pending.expired}; fence {pending.fence_ns / 1e6:.0f} ms")
         if self.ctl is None or now < getattr(self, "_next_slow", 0):
             return
         self._next_slow = now + 100_000_000
@@ -2815,8 +3011,11 @@ class FVEngine:
         return max(0, -self._positions().get(inst, 0) * (1 if side == "bid" else -1))
 
     def _take_priority(self, opportunity, exit_cap, ctx):
+        """Expected value per request: compared with the best quote update's (_quote_value) for the last slots."""
         if not self.prioritize_actions:
             return opportunity.edge
+        if opportunity.module == Bot625Taker.name and not opportunity.close_only:
+            return self._taker_displayed_value(opportunity, ctx)   # executable lots x edge, one request
         size = min(opportunity.size, self._capacity(opportunity.instrument, opportunity.side))
         if exit_cap is not None:
             size = min(size, exit_cap)
@@ -2884,6 +3083,8 @@ class FVEngine:
                     ranked[i] = take
 
         def skip(o, why):            # bot625_taker logs every detection it did not act on, with the reason
+            if why == "budget" and o.module == Bot625Taker.name:
+                self._taker_starved_until = now_ns(exchange) + TAKER_STARVED_NS
             cb = getattr(mods[o.module], "on_skip", None)
             if cb is not None:
                 cb(o, why, now_ns(exchange))
@@ -2914,6 +3115,9 @@ class FVEngine:
                 for o2, _ in ranked[k:]:
                     skip(o2, "budget")
                 break
+            if o.module == "option_take" and self._option_budget(now) < 1:
+                skip(o, "option_budget")
+                continue
             if o.module == Bot625Taker.name and self._own_cross(exchange, o.instrument, o.side, o.price):
                 skip(o, "self_trade")
                 continue
@@ -2972,14 +3176,23 @@ class FVEngine:
                 plans = o.plans
             if o.instrument == "OB5X_ETF" or _type(self.defs[o.instrument]) == "STOCK":
                 self._exposure().reserve(o.instrument, o.side, size)
+            sent_ns = now_ns(exchange)
+            if self._timing is not None and o.module == Bot625Taker.name and not self._ioc_lapped:
+                self._ioc_lapped = True
+                self._timing["@pass_start_to_625_ioc"].append(time.perf_counter_ns() - self._pass_t0)
             r = self._send(exchange, exchange.insert_order, o.instrument, price=o.price, volume=size, side=o.side,
                            order_type="ioc")
+            if o.module == "option_take":
+                self._option_sent.append(sent_ns)
             if o.module == Bot625Taker.name and o.instrument in self._taker_risk_stocks:
                 self._taker_risk_snapshot = None
                 if (not hasattr(exchange, "sim_time_ns")
                         and (r.success or str(getattr(r, "error_reason", "")).startswith("failed:"))):
+                    # a reply (success) means the exchange has matched the IOC: release its remainder once its
+                    # fills are applied; no reply (failed:) keeps the hedge_wait_ms deadline
                     self._taker_pending.reserve(o.instrument, o.side, size, getattr(r, "order_id", None),
-                                                now_ns(exchange) + self.hedge_wait_ns)
+                                                now_ns(exchange) + self.hedge_wait_ns,
+                                                replied_ns=now_ns(exchange) if r.success else None, sent_ns=sent_ns)
             self.stats[o.module]["takes"] += 1
             self.stats[o.module]["edge_sum"] += o.edge
             if isinstance(module, OptionTake) and size > module.size:
@@ -3153,117 +3366,133 @@ class FVEngine:
             -(self._quote_value(ctx, kv[1], for_update=True) if self.prioritize_actions and kv[1] else 0),
             self._quote_rank(kv[0][0]),
         ))
-        for (inst, side), o in order:
-            now = now_ns(exchange)
-            if o is not None and o.module == "option_mm" and not self.option_mm.sweep_allows(inst, now):
-                o = None
-            if self._used(now) >= self.budget:
-                return
-            oid = self._quotes.get((inst, side))
-            cur = exchange.get_outstanding_orders(inst).get(oid) if oid else None
-            if oid and cur is None:
-                del self._quotes[(inst, side)]
-                oid = None
-            size = hard = risk_size = 0
-            if o is not None:
-                hard = int(self._capacity(inst, side, replacing_quote=True))
-                if o.close_only:
-                    hard = min(hard, self._close_room(o, replacing=True))
-                risk_size = hard
-                size = min(o.size, hard)
-                if o.band:
-                    risk_size = min(risk_size, int(self._band_room(inst, side, now)))
-                    size = min(size, risk_size)
-                for h, r in (o.plans[0] if o.plans else []):
-                    hedge_side = "ask" if (r > 0) == (side == "bid") else "bid"
-                    if o.module == "option_mm":
-                        old = previous.get(((inst, side), h, hedge_side), 0)
-                        room = self._option_hedge_room(h, hedge_side) - reserved[h, hedge_side] + old
-                    else:
-                        room = self._capacity(h, hedge_side)
-                    risk_size = min(risk_size, int(room / abs(r)))
-                    size = min(size, risk_size)
-                    if o.module == "option_mm":
-                        reserved[h, hedge_side] += max(0, size * abs(r) - old)
-            if size < 1:
-                if cur:
+        option_mark = None             # _sent.total before this key's actions, if it is an option
+        try:
+            for (inst, side), o in order:
+                if option_mark is not None:
+                    self._count_option_requests(option_mark)
+                    option_mark = None
+                now = now_ns(exchange)
+                if o is not None and o.module == "option_mm" and not self.option_mm.sweep_allows(inst, now):
+                    o = None
+                if self._used(now) >= self.budget:
+                    return
+                oid = self._quotes.get((inst, side))
+                cur = exchange.get_outstanding_orders(inst).get(oid) if oid else None
+                if oid and cur is None:
+                    del self._quotes[(inst, side)]
+                    oid = None
+                if inst in self._option_insts and self.option_budget_per_s is not None:
+                    # options get the idle budget only; withdrawing a quote (o None) or one now through fair is
+                    # always allowed
+                    if o is not None and self._option_budget(now) < (2 if cur else 1):
+                        if not cur or o.edge + (cur.price - o.price) * (1 if side == "ask" else -1) >= -1e-9:
+                            continue
+                        o = None
+                    option_mark = self._sent.total
+                size = hard = risk_size = 0
+                if o is not None:
+                    hard = int(self._capacity(inst, side, replacing_quote=True))
+                    if o.close_only:
+                        hard = min(hard, self._close_room(o, replacing=True))
+                    risk_size = hard
+                    size = min(o.size, hard)
+                    if o.band:
+                        risk_size = min(risk_size, int(self._band_room(inst, side, now)))
+                        size = min(size, risk_size)
+                    for h, r in (o.plans[0] if o.plans else []):
+                        hedge_side = "ask" if (r > 0) == (side == "bid") else "bid"
+                        if o.module == "option_mm":
+                            old = previous.get(((inst, side), h, hedge_side), 0)
+                            room = self._option_hedge_room(h, hedge_side) - reserved[h, hedge_side] + old
+                        else:
+                            room = self._capacity(h, hedge_side)
+                        risk_size = min(risk_size, int(room / abs(r)))
+                        size = min(size, risk_size)
+                        if o.module == "option_mm":
+                            reserved[h, hedge_side] += max(0, size * abs(r) - old)
+                if size < 1:
+                    if cur:
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=oid)
+                        module = self._take_plans.get(oid, (None,))[0]
+                        if module not in ("option_mm", "stock_reversion"):
+                            self._quotes.pop((inst, side), None)
+                    continue
+                can_add = (not self.prioritize_actions or o.close_only or self.budget <= 1
+                           or self._used(now) < self.budget - 1)
+                if cur and abs(cur.price - o.price) < 1e-9:
+                    # The old order can fill before its amend takes effect.
+                    if exposure.over_limit(inst, side):
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=oid)
+                        self._quotes.pop((inst, side), None)
+                        continue
+                    if size != cur.volume:
+                        if cur.volume <= risk_size and not self._routine_quote_room(now):
+                            continue
+                        if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
+                            if not can_add or (self.prioritize_actions and cur.volume >= max(1, size // 2)):
+                                continue
+                            size = max(cur.volume, size - cur.volume)
+                        elif cur.volume - 1 + size > hard:
+                            # an amend sets the remaining volume: after an in-flight fill of up to
+                            # cur.volume - 1 lots, a smaller amend can still add exposure past the limit
+                            self._sent.append(now)
+                            batch.delete(inst, order_id=oid)
+                            if o.module != "option_mm" and not o.close_only:
+                                self._quotes.pop((inst, side), None)
+                            continue
+                        if size != cur.volume and exposure.room(inst, side, size) == size:
+                            self._sent.append(now)
+                            exposure.reserve(inst, side, size)
+                            batch.amend(inst, order_id=oid, volume=size)
+                            if oid in self._quote_left:   # amend sets the remaining volume
+                                self._quote_left[oid] = size
+                        elif self.taker_request_reserve and cur.volume > risk_size:
+                            self._sent.append(now)
+                            batch.delete(inst, order_id=oid)
+                    continue
+                if self.taker_request_reserve and cur and (cur.volume > risk_size or exposure.over_limit(inst, side)):
                     self._sent.append(now)
                     batch.delete(inst, order_id=oid)
-                    module = self._take_plans.get(oid, (None,))[0]
-                    if module not in ("option_mm", "stock_reversion"):
-                        self._quotes.pop((inst, side), None)
-                continue
-            can_add = (not self.prioritize_actions or o.close_only or self.budget <= 1
-                       or self._used(now) < self.budget - 1)
-            if cur and abs(cur.price - o.price) < 1e-9:
-                # The old order can fill before its amend takes effect.
-                if exposure.over_limit(inst, side):
+                    continue
+                if not can_add or not self._routine_quote_room(now, actions=2 if cur else 1):
+                    if self.taker_request_reserve and cur and not o.close_only:
+                        old_edge = o.edge + (cur.price - o.price) * (1 if side == "ask" else -1)
+                        if old_edge < -1e-9:
+                            self._sent.append(now)
+                            batch.delete(inst, order_id=oid)
+                    continue
+                if o.module == "option_mm" and self.option_mm.max_quote_sides is not None:
+                    if (inst, side) not in option_working and len(option_working) >= self.option_mm.max_quote_sides:
+                        continue
+                if o.module == "stock_reversion" and self._own_cross(exchange, inst, side, o.price):
+                    continue
+                if cur:
+                    if o.module == "option_mm" or o.close_only:
+                        # Confirm disappearance on the next pass before replacing. A
+                        # refused delete leaves the old order tracked and retryable.
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=oid)
+                        continue
+                    size = min(size, int(self._capacity(inst, side)))   # counts the old quote as if it fills
                     self._sent.append(now)
                     batch.delete(inst, order_id=oid)
                     self._quotes.pop((inst, side), None)
-                    continue
-                if size != cur.volume:
-                    if cur.volume <= risk_size and not self._routine_quote_room(now):
+                    if size < 1 or self._used(now) >= self.budget - int(self.prioritize_actions and self.budget > 1):
                         continue
-                    if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
-                        if not can_add or (self.prioritize_actions and cur.volume >= max(1, size // 2)):
-                            continue
-                        size = max(cur.volume, size - cur.volume)
-                    elif cur.volume - 1 + size > hard:
-                        # an amend sets the remaining volume: after an in-flight fill of up to
-                        # cur.volume - 1 lots, a smaller amend can still add exposure past the limit
-                        self._sent.append(now)
-                        batch.delete(inst, order_id=oid)
-                        if o.module != "option_mm" and not o.close_only:
-                            self._quotes.pop((inst, side), None)
-                        continue
-                    if size != cur.volume and exposure.room(inst, side, size) == size:
-                        self._sent.append(now)
-                        exposure.reserve(inst, side, size)
-                        batch.amend(inst, order_id=oid, volume=size)
-                        if oid in self._quote_left:   # amend sets the remaining volume
-                            self._quote_left[oid] = size
-                    elif self.taker_request_reserve and cur.volume > risk_size:
-                        self._sent.append(now)
-                        batch.delete(inst, order_id=oid)
-                continue
-            if self.taker_request_reserve and cur and (cur.volume > risk_size or exposure.over_limit(inst, side)):
+                size = exposure.room(inst, side, size)
+                if size < 1:
+                    continue
+                exposure.reserve(inst, side, size)
                 self._sent.append(now)
-                batch.delete(inst, order_id=oid)
-                continue
-            if not can_add or not self._routine_quote_room(now, actions=2 if cur else 1):
-                if self.taker_request_reserve and cur and not o.close_only:
-                    old_edge = o.edge + (cur.price - o.price) * (1 if side == "ask" else -1)
-                    if old_edge < -1e-9:
-                        self._sent.append(now)
-                        batch.delete(inst, order_id=oid)
-                continue
-            if o.module == "option_mm" and self.option_mm.max_quote_sides is not None:
-                if (inst, side) not in option_working and len(option_working) >= self.option_mm.max_quote_sides:
-                    continue
-            if o.module == "stock_reversion" and self._own_cross(exchange, inst, side, o.price):
-                continue
-            if cur:
-                if o.module == "option_mm" or o.close_only:
-                    # Confirm disappearance on the next pass before replacing. A
-                    # refused delete leaves the old order tracked and retryable.
-                    self._sent.append(now)
-                    batch.delete(inst, order_id=oid)
-                    continue
-                size = min(size, int(self._capacity(inst, side)))   # counts the old quote as if it fills
-                self._sent.append(now)
-                batch.delete(inst, order_id=oid)
-                self._quotes.pop((inst, side), None)
-                if size < 1 or self._used(now) >= self.budget - int(self.prioritize_actions and self.budget > 1):
-                    continue
-            size = exposure.room(inst, side, size)
-            if size < 1:
-                continue
-            exposure.reserve(inst, side, size)
-            self._sent.append(now)
-            self._batch_new[(inst, side)] = size
-            self._batch_sizes[(inst, side)] = size
-            if o.module == "option_mm":
-                option_working.add((inst, side))
-            inserts.append(((inst, side), o, batch.insert(inst, price=o.price, volume=size, side=side,
-                                                          order_type="limit")))
+                self._batch_new[(inst, side)] = size
+                self._batch_sizes[(inst, side)] = size
+                if o.module == "option_mm":
+                    option_working.add((inst, side))
+                inserts.append(((inst, side), o, batch.insert(inst, price=o.price, volume=size, side=side,
+                                                              order_type="limit")))
+        finally:
+            if option_mark is not None:
+                self._count_option_requests(option_mark)

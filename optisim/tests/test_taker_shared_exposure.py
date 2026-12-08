@@ -132,3 +132,58 @@ def test_execution_snapshot_getters_run_on_the_execution_loop(tmp_path):
         loop.call_soon_threadsafe(loop.stop)
         thread.join()
         loop.close()
+
+
+def test_replied_ioc_releases_its_remainder_after_the_fence(monkeypatch):
+    ex = exchange_stub()
+    ex.positions.update(MU=70, UBER=20)
+    engine = setup(ex, "MU,UBER", mu_uber_shared_cap=True)
+    monkeypatch.setattr("optisim.strategies.fv_engine.time.time_ns", lambda: ex.now)
+    deadline = ex.now + engine.hedge_wait_ns
+    pending = engine._taker_pending
+    pending.reserve("MU", "bid", 10, 123, deadline, replied_ns=ex.now, sent_ns=ex.now - 3_000_000)
+    assert engine._taker_trial_room("MU", "bid", refresh_risk=True) == 6      # inside the fence: still held
+    ex.now += pending.fence_ns
+    ex.positions["MU"] += 4                                                    # 4 of 10 filled
+    ex.trades = {"MU": [NS(order_id=123, volume=4)]}
+    assert engine._taker_trial_room("MU", "bid", refresh_risk=True) == 12     # remainder released, no expiry
+    assert not pending.orders and pending.resolution_ns == [pending.fence_ns + 3_000_000]
+    assert [name for name, _ in ex.events] == []
+    # a fill after release: logged, and the fence doubles
+    ex.now += 1_000_000
+    ex.trades = {"MU": [NS(order_id=123, volume=4), NS(order_id=123, volume=2)]}
+    engine._taker_trial_room("MU", "bid", refresh_risk=True)
+    assert pending.late_fills == 1 and pending.fence_ns >= 10_000_000
+    assert [name for name, _ in ex.events] == ["taker_ioc_late_fill"]
+
+
+def test_unanswered_ioc_keeps_the_deadline(monkeypatch):
+    ex = exchange_stub()
+    ex.positions.update(MU=70)
+    engine = setup(ex, "MU,UBER", mu_uber_shared_cap=True)
+    monkeypatch.setattr("optisim.strategies.fv_engine.time.time_ns", lambda: ex.now)
+    engine._taker_pending.reserve("MU", "bid", 10, None, ex.now + engine.hedge_wait_ns, replied_ns=None)
+    ex.now += 50_000_000
+    assert engine._taker_trial_room("MU", "bid", refresh_risk=True) == 10     # cap 90 - 70 - 10 still held
+    ex.now += engine.hedge_wait_ns
+    assert engine._taker_trial_room("MU", "bid", refresh_risk=True) == 20
+    assert [name for name, _ in ex.events] == ["taker_ioc_expired"]
+
+
+def test_pltr_sndk_shared_limit_replaces_the_sndk_caps(monkeypatch):
+    ex = exchange_stub()
+    ex.positions.update(PLTR=60, SNDK=20)
+    books = {"MU": market(80), "UBER": market(40), "SNDK": market(43), "PLTR": market(45.8)}
+    ex.taker_execution_snapshot = lambda stocks, trades: (
+        ex.now, ex.get_positions(), {s: ex.get_outstanding_orders(s) for s in stocks}, books, ex.trades if trades else {})
+    engine = setup(ex, "MU,UBER,PLTR,SNDK", mu_uber_shared_cap=True, pltr_sndk_shared_cap=True)
+    monkeypatch.setattr("optisim.strategies.fv_engine.time.time_ns", lambda: ex.now)
+    w = 1.0974 * 43 / 45.8
+    value = 60 + w * 20
+    assert engine._taker_trial_room("PLTR", "bid", refresh_risk=True) == int(95 - value)
+    assert engine._taker_trial_room("SNDK", "bid", refresh_risk=True) == int((95 - value) / w)
+    assert engine._taker_trial_room("SNDK", "ask", refresh_risk=True) == 90 + 20     # SNDK's own cap binds
+    # a PLTR notice caps PLTR only; no precautionary SNDK cap
+    ex.reports.append((ex.now, frozenset({"PLTR"})))
+    engine._taker_trial_room("PLTR", "bid")
+    assert "SNDK" not in engine._taker_cap_until and "PLTR" in engine._taker_cap_until

@@ -33,6 +33,12 @@ DELTA_PENALTY_PCT = 0.02
 ORDER_TYPE_LIMIT, ORDER_TYPE_IOC = "limit", "ioc"
 _CHUNK = 1_000_000
 _INF = float("inf")
+# per_underlying_hedged as seen live (logs9-19): value = own position + sum of weight * linked position; |value| > 100
+# -> the exchange immediately cuts the contributing positions to 90 at 2% worse than fair. ("mid", beta): weight =
+# beta * mid_linked / mid_own (fitted on notices: runs/latest_20261206/deploy18_delta_audit.py); a number: exact.
+HEDGED_LINKS = {"MU": (("UBER", ("mid", 0.81)),), "PLTR": (("SNDK", ("mid", 1.0974)),),
+                "TSLA": (("OB5X_ETF", 2.2453889 * 0.0625),), "NVDA": (("OB5X_ETF", 0.9532062 * 0.0625),)}
+HEDGED_LIMIT, HEDGED_TARGET = 100, 90
 _OUR_ID_BASE = 10**12  # our order ids / trade ids live far away from historical ids
 
 
@@ -124,7 +130,7 @@ class _OptionDeltaContext:
 
 class SimExchange:
     def __init__(self, events, latency_ms=5.0, max_nr_trade_history=100, instrument_defs=None, option_vol=3.0,
-                 order_feed=False):
+                 order_feed=False, hedged_limits=False):
         """order_feed: expose the public per-order feed (_i.poll_new_orders) like an order-subscribed client.
         False (default) = what the live Exchange gives: aggregated price books and trade ticks only."""
         self.instruments = list(events["instruments"])
@@ -179,6 +185,17 @@ class SimExchange:
 
         self.violations = {"position_limit": 0, "outstanding_volume_limit": 0, "rate_limit": 0,
                            "delta_penalty": 0, "disconnects": 0}
+        # hedged_limits: model per_underlying_hedged (HEDGED_LINKS) on every own fill
+        self._hedged = {}
+        if hedged_limits:
+            code = {n: i for i, n in enumerate(self.instruments)}
+            for own, links in HEDGED_LINKS.items():
+                if own in code and all(l in code for l, _ in links):
+                    self._hedged[code[own]] = [(code[l], w) for l, w in links]
+            self.violations["hedged_cut"] = 0
+            self.hedged_cost = 0.0
+            self.hedged_cuts_by = {}
+            self.hedged_listener = None      # callable(ts, stock): the live notification (guard._hedged_reports)
         self.fills_log = []    # tuples, see FILL_COLUMNS
         self.actions_log = []  # tuples, see ACTION_COLUMNS
 
@@ -326,6 +343,51 @@ class SimExchange:
         self.fills_log.append((ts, self.instruments[inst], SIDE_NAMES[o.side], price, qty, liquidity,
                                o.order_id, trade_id, cause, self._pos[inst]))
         self._check_delta(inst, ts)
+        if self._hedged:
+            self._check_hedged(ts)
+
+    def _hedged_weights(self, own):
+        out = []
+        for linked, w in self._hedged[own]:
+            if isinstance(w, tuple):
+                m_own, m_link = self._mid(own), self._mid(linked)
+                if not m_own or not m_link:
+                    return None
+                w = w[1] * m_link / m_own
+            out.append((linked, w))
+        return out
+
+    def _check_hedged(self, ts):
+        """Cut every breached value back to HEDGED_TARGET, contributions reduced in proportion, at 2% worse
+        than mid (a single-sided booking, like the live exchange's forced reduction)."""
+        for own in self._hedged:
+            weights = self._hedged_weights(own)
+            if weights is None:
+                continue
+            legs = [(own, 1.0)] + weights
+            value = sum(self._pos[i] * w for i, w in legs)
+            if abs(value) <= HEDGED_LIMIT:
+                continue
+            self.violations["hedged_cut"] += 1
+            name = self.instruments[own]
+            self.hedged_cuts_by[name] = self.hedged_cuts_by.get(name, 0) + 1
+            if self.hedged_listener is not None:
+                self.hedged_listener(ts, name)
+            sgn = 1 if value > 0 else -1
+            excess = abs(value) - HEDGED_TARGET
+            same = [(i, w) for i, w in legs if sgn * self._pos[i] * w > 0]
+            total = sum(sgn * self._pos[i] * w for i, w in same)
+            for i, w in same:
+                q = min(abs(self._pos[i]), int(math.ceil(excess * (sgn * self._pos[i] * w) / total / w - 1e-9)))
+                if q <= 0:
+                    continue
+                mid = self._mid(i)
+                price = mid * (1 - DELTA_PENALTY_PCT) if sgn > 0 else mid * (1 + DELTA_PENALTY_PCT)
+                self._pos[i] -= sgn * q
+                self._cash[i] += sgn * q * price
+                self.hedged_cost += q * mid * DELTA_PENALTY_PCT
+                self.fills_log.append((ts, self.instruments[i], "ask" if sgn > 0 else "bid", price, q,
+                                       "penalty", -1, -1, -1, self._pos[i]))
 
     # =====================================================================================
     # Delta penalty
