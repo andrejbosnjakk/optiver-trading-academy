@@ -15,12 +15,29 @@ timers (hedge waits, pnl checks) still run. Each action logs its reaction time (
 The strategy gets position_limit=max_pos if its constructor accepts it, so its own sizing agrees
 with the guard. Stops when the kill switch has finished shutting down (or on Ctrl-C, which runs
 the same shutdown).
+
+Never freeze (logs19 stalled 52 min: the console pipe into a browser terminal stopped draining and a
+print blocked the engine, then the network thread's logging):
+  - live, stdout/stderr go through a relay thread: console.log in the log dir always, the terminal only when it
+    takes the bytes (a separate writer thread; lines are dropped when it falls behind). Trading threads never
+    write to the terminal themselves.
+  - faulthandler: all thread stacks on SIGUSR1 (kill -USR1 <pid>) and on a stall.
+  - watchdog thread: the loop beats every pass. Stalled > --watchdog-s: dump stacks; stalled > --watchdog-exit-s:
+    exit with RESTART_EXIT so RUN.txt's loop starts a fresh process (fresh client, --cancel-on-start, the same
+    --end-at). Remote calls are bounded by the guard (1 s) and a silent feed forces a reconnect in-process.
+  - gc: frozen after startup and disabled while trading; generation 0 is collected when the loop is idle.
 """
 import argparse
+import faulthandler
+import gc
 import importlib
 import inspect
 import logging
+import os
+import queue
+import signal
 import sys
+import threading
 import time
 
 
@@ -60,8 +77,13 @@ def build(argv=None):
     ap.add_argument("--log-dir", default="logs")
     ap.add_argument("--tick-ms", type=float, default=0, help="fixed tick grid instead of event-driven")
     ap.add_argument("--poll", action="store_true", help="loop continuously instead of waiting for events")
-    ap.add_argument("--idle-ms", type=float, default=50, help="event mode: wake at least this often")
+    ap.add_argument("--idle-ms", type=float, default=50, help="event mode: wake at least this often (max 100)")
+    ap.add_argument("--end-at", type=float, help="absolute stop time, unix seconds (kept across restarts)")
+    ap.add_argument("--cancel-on-start", action="store_true", help="restart: delete resting orders first")
+    ap.add_argument("--watchdog-s", type=float, default=3.0, help="loop stall that dumps all thread stacks")
+    ap.add_argument("--watchdog-exit-s", type=float, default=3.5, help="loop stall that exits for a restart")
     a = ap.parse_args(argv)
+    a.idle_ms = min(a.idle_ms, 100.0)
     mod, cls_name = a.strategy.split(":")
     cls = getattr(importlib.import_module(mod), cls_name)
     params = dict(kv.split("=", 1) for kv in a.param)
@@ -73,11 +95,129 @@ def build(argv=None):
     guard = Guard(cls(**params), max_pos=a.max_pos, max_loss=a.max_loss, max_disconnects=a.max_disconnects,
                   max_actions_per_s=a.max_actions_per_s, log_dir=a.log_dir, duration_s=a.duration_s,
                   exchange_factory=_exchange_cls(), loss_avg_s=a.loss_avg_s,
-                  max_realised_loss=a.max_realised_loss)
+                  max_realised_loss=a.max_realised_loss,
+                  end_at_ns=int(a.end_at * 1e9) if a.end_at else None, cancel_on_start=a.cancel_on_start)
     return guard, a
 
 
-def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50):
+RESTART_EXIT = 75                     # RUN.txt restarts the process on this exit code
+
+
+class Console:
+    """Owns fds 1 and 2: a relay thread copies everything (prints, logging, faulthandler dumps) to console.log
+    and hands it to a terminal writer through a bounded queue, so a terminal that stops reading only loses
+    lines on screen. Neither the trading thread nor optibook's network thread can block on the terminal."""
+
+    def __init__(self, path, max_chunks=256):
+        self.dropped = 0
+        self._log = open(path, "ab", buffering=0)
+        self._term = os.dup(2)
+        self._q = queue.Queue(max_chunks)
+        r, w = os.pipe()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(w, 1)
+        os.dup2(w, 2)
+        os.close(w)
+        self._r = r
+        threading.Thread(target=self._relay, name="console-relay", daemon=True).start()
+        threading.Thread(target=self._terminal, name="console-terminal", daemon=True).start()
+
+    def _relay(self):
+        while True:
+            data = os.read(self._r, 65536)
+            if not data:
+                return
+            try:
+                self._log.write(data)
+            except OSError:
+                pass
+            try:
+                self._q.put_nowait(data)
+            except queue.Full:
+                self.dropped += len(data)
+
+    def _terminal(self):
+        while True:
+            data = self._q.get()
+            try:
+                os.write(self._term, data)
+            except OSError:
+                pass
+
+
+class Watchdog:
+    """Wall-clock heartbeat of the trading loop, checked from its own thread."""
+
+    def __init__(self, guard, dump_s=3.0, exit_s=3.5, exit_fn=None, period_s=0.1):
+        self.guard, self.dump_ns, self.exit_ns = guard, int(dump_s * 1e9), int(exit_s * 1e9)
+        self.exit_fn = exit_fn or (lambda: os._exit(RESTART_EXIT))
+        self.period_s = period_s
+        self.last = time.monotonic_ns()
+        self.dumped = False
+        self.fired = False
+        self._stop = threading.Event()
+        guard.watchdog = self
+
+    def beat(self):
+        self.last = time.monotonic_ns()
+        self.dumped = False
+
+    def grace(self, seconds):
+        """A legitimately long step (connect() waits up to 5 s for the exchange): extend the next deadline."""
+        self.last = max(self.last, time.monotonic_ns() + int(seconds * 1e9))
+
+    def start(self):
+        threading.Thread(target=self._run, name="watchdog", daemon=True).start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+
+    def _run(self):
+        while not self._stop.wait(self.period_s):
+            stalled = time.monotonic_ns() - self.last
+            if stalled > self.dump_ns and not self.dumped:
+                self.dumped = True
+                try:
+                    self.guard._event(None, "watchdog_stall", f"loop stalled {stalled / 1e9:.1f} s; thread stacks follow")
+                    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+                except Exception:
+                    pass
+            if stalled > self.exit_ns and not self.fired:
+                self.fired = True
+                try:
+                    self.guard._event(None, "watchdog_restart",
+                                      f"loop stalled {stalled / 1e9:.1f} s; exit {RESTART_EXIT} for a fresh process")
+                except Exception:
+                    pass
+                self.exit_fn()
+
+
+class _GcPacer:
+    """gc off while trading (startup objects frozen out of every later collection). After a pass with no message
+    waiting, the young generation is collected once it holds a few thousand objects (well under 1 ms), every
+    20th time generation 1 and every 500th the full heap; past 50,000 young objects it collects regardless."""
+
+    def __init__(self, young=3000):
+        self.n = 0
+        self.young = young
+        gc.collect()
+        gc.freeze()
+        gc.disable()
+
+    def after_pass(self, idle):
+        young = gc.get_count()[0]
+        if (idle and young > self.young) or young > 50_000:
+            self.n += 1
+            gc.collect(2 if self.n % 500 == 0 else 1 if self.n % 20 == 0 else 0)
+
+    @staticmethod
+    def close():
+        gc.enable()
+
+
+def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50, watchdog=None, gc_pacer=None):
     tick_ns = int(tick_ms * 1e6)
     t = time.time_ns()
     feed = None
@@ -90,9 +230,13 @@ def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50):
     print(f"loop: {'event-driven' if feed else f'tick {tick_ms} ms' if tick_ns else 'polling'}", file=sys.stderr)
     try:
         while not guard.stopped:
+            if watchdog is not None:
+                watchdog.beat()
             if feed is not None:
                 guard.trigger = feed.wait(idle_ms / 1e3)
             guard.on_tick(exchange)
+            if gc_pacer is not None:
+                gc_pacer.after_pass(idle=feed is None or not feed.evt.is_set())
             if feed is not None:
                 continue
             if tick_ns:
@@ -104,8 +248,14 @@ def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50):
     except KeyboardInterrupt:
         guard._kill(guard.exchange or exchange, "keyboard interrupt")
         while not guard.stopped:
+            if watchdog is not None:
+                watchdog.beat()
             guard.on_tick(guard.exchange or exchange)
             time.sleep(0.01)
+    if watchdog is not None:
+        watchdog.stop()
+    if gc_pacer is not None:
+        gc_pacer.close()
     exchange = guard.exchange or exchange   # the guard may have swapped in a fresh client
     try:
         positions = exchange.get_positions()
@@ -116,11 +266,28 @@ def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50):
 
 
 def main(argv=None):
-    logging.basicConfig(level=logging.INFO)
+    raw = sys.argv[1:] if argv is None else argv
+    log_dir = next((raw[i + 1] for i, v in enumerate(raw[:-1]) if v == "--log-dir"), "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    console = Console(os.path.join(log_dir, "console.log")) if os.name == "posix" else None
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+    faulthandler.enable(file=sys.stderr, all_threads=True)
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
+    print(f"pid {os.getpid()}: kill -USR1 {os.getpid()} dumps all thread stacks"
+          f"{'; console relayed to ' + os.path.join(log_dir, 'console.log') if console else ''}", file=sys.stderr)
     guard, a = build(argv)
     exchange = _exchange_cls()()
     exchange.connect()
-    run(exchange, guard, a.tick_ms, a.poll, a.idle_ms)
+    watchdog = Watchdog(guard, a.watchdog_s, a.watchdog_exit_s).start()
+    run(exchange, guard, a.tick_ms, a.poll, a.idle_ms, watchdog=watchdog, gc_pacer=_GcPacer())
+    if console is not None and console.dropped:
+        print(f"console: {console.dropped} bytes not shown on the terminal (all in console.log)", file=sys.stderr)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    time.sleep(0.2)                   # let the relay copy the last lines
+    # a strategy exception stops this process, not the round: RUN.txt starts a fresh one
+    os._exit(RESTART_EXIT if str(guard.kill_reason).startswith("strategy raised") else 0)
 
 
 if __name__ == "__main__":

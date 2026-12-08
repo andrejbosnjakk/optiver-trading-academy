@@ -91,12 +91,14 @@ class _Csv:
         new = not os.path.exists(path)
         self._f = open(path, "a", newline="", buffering=1)
         self._w = csv.writer(self._f)
+        self._lock = threading.Lock()       # events.csv is also written from optibook's network thread
         if new:
             self._w.writerow(header)
 
     def write(self, row):
-        self._w.writerow(row)
-        self._f.flush()
+        with self._lock:
+            self._w.writerow(row)
+            self._f.flush()
 
     def close(self):
         self._f.close()
@@ -111,6 +113,7 @@ class EventFeed:
         self.evt = threading.Event()
         self.last = (None, None)     # (exchange ts ns, local receive ns) of the latest message
         self.count = 0
+        self.attached_ns = None      # feed-stall clock starts here when no message has arrived yet
 
     def attach(self, exchange):
         info = getattr(exchange, "_i", None)
@@ -120,7 +123,15 @@ class EventFeed:
         for c in (info, getattr(exchange, "_e", None)):
             if c is not None and hasattr(c, "add_disconnect_callback"):
                 c.add_disconnect_callback(lambda *a, **k: self.evt.set())
+        self.attached_ns = time.time_ns()
         return True
+
+    def silent_ns(self, now):
+        """Nanoseconds since the last message (or since attaching, before the first one)."""
+        last = self.last[1]
+        if last is None or (self.attached_ns is not None and last < self.attached_ns):
+            last = self.attached_ns
+        return 0 if last is None else now - last
 
     def _on_msg(self, msg):
         self.last = (msg.timestamp, time.time_ns())
@@ -204,10 +215,13 @@ class _Batch:
     def flush(self):
         for p in self.items:
             try:
-                r = p.fut.result(timeout=5)
+                r = p.fut.result(timeout=CALL_TIMEOUT_S)
                 err = None if r.success else r.error_reason
             except Exception as e:
                 r, err = None, f"failed: {type(e).__name__}: {e}"
+                if isinstance(e, TimeoutError):
+                    p.fut.cancel()
+                    self.s._g.request_reconnect(f"no reply within {CALL_TIMEOUT_S:g} s")
             sent_ns, t0, trig, meta = p.meta
             action, inst, oid, side, price, volume, otype = meta
             if r is not None and getattr(r, "order_id", None) is not None:
@@ -224,10 +238,28 @@ class _Batch:
 
 
 BURST_MS = 250                      # spreading window
-BURST_FRAC = 0.3                    # at most this share of the per-second budget inside any BURST_MS
+BURST_FRAC = 0.3                    # at most this share (rounded: 20 -> 6, 22 -> 7, 24 -> 7) inside any BURST_MS
 INFLIGHT_MS = 300                   # an insert's order update arrives within ~25 ms (call_ms p99 live)
 RECONNECT_REQUESTS = 3              # login + book subscriptions sent by connect()
 EXCHANGE_REQUEST_LIMIT = 25
+CALL_TIMEOUT_S = 1.0                # a reply slower than this (live p99 ~20 ms) means a dead connection: reconnect
+FEED_STALL_NS = 3_000_000_000       # connected, but no info-feed message for this long: reconnect
+DISCONNECT_WAIT_S = 1.0             # closing a dropped client may hang on its loop: never wait longer
+
+
+def burst_cap(per_second):
+    return max(1, int(BURST_FRAC * per_second + 0.5))
+
+
+def _snapshot(seq):
+    """list(deque) the network thread may append to: retry the copy if it raced (logs16 crash)."""
+    for _ in range(5):
+        try:
+            return list(seq)
+        except RuntimeError as e:
+            if "mutated during iteration" not in str(e):
+                raise
+    return None
 
 PRICE_LIMIT_MARGIN = 0.9            # we don't know the exchange's reference price exactly (mid vs last trade)
 DEFAULT_PRICE_CHANGE_LIMIT = (5.0, 0.10)
@@ -269,9 +301,61 @@ class SafeExchange:
         self._g = guard
         self._sent = deque()
         self._inflight = {}          # order id -> (inst, side, price, ns): inserted, not yet in get_outstanding_orders
+        self._cursor = {}            # (feed, instrument) -> last object returned by our own poll
 
     def __getattr__(self, name):   # getters, sim_time_ns, ... go straight through
         return getattr(self._ex, name)
+
+    def _live(self):
+        return hasattr(self._ex, "_e") and hasattr(self._ex, "_wrapper") and not hasattr(self._ex, "sim_time_ns")
+
+    # ---- race-free reads of the client's trade deques (its network thread appends while we read) ----
+    def _history(self, client, attr):
+        store = getattr(client, attr, None) if client is not None else None
+        return store if isinstance(store, dict) else None
+
+    def _poll(self, kind, instrument_id, client, attr, fallback):
+        """Our own cursor (the last object returned, by identity) instead of optibook's index cursor: its
+        list(islice(...)) races with the network thread (logs16: 'deque mutated during iteration') and its index
+        shifts when the capped deque evicts. Eviction only drops older items, so everything after our last item,
+        or the whole copy if that item was evicted, is new."""
+        store = self._history(client, attr)
+        if store is None:
+            return fallback(instrument_id)
+        items = _snapshot(store.get(instrument_id, ()))
+        if items is None:
+            return []                    # the cursor is unchanged: the next poll returns these too
+        key = (kind, instrument_id)
+        last = self._cursor.get(key)
+        start = 0
+        if last is not None:
+            for i in range(len(items) - 1, -1, -1):
+                if items[i] is last:
+                    start = i + 1
+                    break
+        if items:
+            self._cursor[key] = items[-1]
+        return items[start:]
+
+    def poll_new_trades(self, instrument_id):
+        return self._poll("own", instrument_id, getattr(self._ex, "_e", None), "_trade_history",
+                          self._ex.poll_new_trades)
+
+    def poll_new_trade_ticks(self, instrument_id):
+        return self._poll("tick", instrument_id, getattr(self._ex, "_i", None), "_trade_tick_history",
+                          self._ex.poll_new_trade_ticks)
+
+    def get_trade_history(self, instrument_id):
+        store = self._history(getattr(self._ex, "_e", None), "_trade_history")
+        if store is None:
+            return self._ex.get_trade_history(instrument_id)
+        return _snapshot(store.get(instrument_id, ())) or []
+
+    def get_trade_tick_history(self, instrument_id):
+        store = self._history(getattr(self._ex, "_i", None), "_trade_tick_history")
+        if store is None:
+            return self._ex.get_trade_tick_history(instrument_id)
+        return _snapshot(store.get(instrument_id, ())) or []
 
     def batch(self):
         return _Batch(self)
@@ -310,7 +394,7 @@ class SafeExchange:
         now = _clock(self._ex)
         cap = self._g.max_actions_per_s
         burst = sum(1 for t in self._sent if t > now - BURST_MS * 1_000_000)
-        return min(rolling, math.ceil(BURST_FRAC * cap) - burst)
+        return min(rolling, burst_cap(cap) - burst)
 
     @property
     def hedged_breach_count(self):
@@ -391,8 +475,23 @@ class SafeExchange:
             return f"refused: worst case {worst} beyond max_pos {self._g.max_pos}"
         return None
 
+    def _call(self, call, coro):
+        """Live: run the client coroutine on its loop and wait at most CALL_TIMEOUT_S (optibook's synchronous
+        call waits forever). Elsewhere (sim, fakes): the plain call."""
+        if coro is None or not self._live():
+            return call()
+        if not self._ex.is_connected():
+            raise ConnectionError("not connected")
+        fut = asyncio.run_coroutine_threadsafe(coro(self._ex._e), self._ex._wrapper.get_loop())
+        try:
+            return fut.result(timeout=CALL_TIMEOUT_S)
+        except TimeoutError:
+            fut.cancel()
+            self._g.request_reconnect(f"no reply within {CALL_TIMEOUT_S:g} s")
+            raise
+
     def _do(self, action, instrument_id, call, check=None, order_id=None, side=None, price=None,
-            volume=None, order_type=None):
+            volume=None, order_type=None, coro=None):
         err = None if self.rate_available() > 0 else "refused: local rate limit"
         if err is None and check is not None:
             err = check()
@@ -402,7 +501,7 @@ class SafeExchange:
             self._sent.append(sent_ns)
             self._g._rate_count(sent_ns, instrument_id)
             try:
-                r = call()
+                r = self._call(call, coro)
             except Exception as e:   # the client asserts when disconnected; remote errors raise
                 r, err = None, f"failed: {type(e).__name__}: {e}"
             if r is not None and not r.success:
@@ -429,7 +528,9 @@ class SafeExchange:
                         check=lambda: (self._worst_case_error(instrument_id, side, volume)
                                        or self._price_error(instrument_id, price)
                                        or self._self_trade_error(instrument_id, side, price)),
-                        side=side, price=price, volume=volume, order_type=order_type)
+                        side=side, price=price, volume=volume, order_type=order_type,
+                        coro=lambda e: e.insert_order(instrument_id=instrument_id, price=price, volume=volume,
+                                                      side=side, order_type=order_type))
 
     def amend_order(self, instrument_id, *, order_id, volume):
         cur = self._ex.get_outstanding_orders(instrument_id).get(order_id)
@@ -442,12 +543,14 @@ class SafeExchange:
         return self._do("amend", instrument_id,
                         lambda: self._ex.amend_order(instrument_id, order_id=order_id, volume=volume),
                         check=check, order_id=order_id, side=cur.side if cur else None,
-                        price=cur.price if cur else None, volume=volume)
+                        price=cur.price if cur else None, volume=volume,
+                        coro=lambda e: e.amend_order(instrument_id, order_id, volume))
 
     def delete_order(self, instrument_id, *, order_id):
         self._inflight.pop(order_id, None)
         return self._do("delete", instrument_id,
-                        lambda: self._ex.delete_order(instrument_id, order_id=order_id), order_id=order_id)
+                        lambda: self._ex.delete_order(instrument_id, order_id=order_id), order_id=order_id,
+                        coro=lambda e: e.delete_order(instrument_id, order_id))
 
     def delete_orders(self, instrument_id):
         class _Ok:
@@ -457,7 +560,11 @@ class SafeExchange:
             self._ex.delete_orders(instrument_id)
             return _Ok()
 
-        r = self._do("delete_orders", instrument_id, call)
+        async def remote(e):
+            await e.delete_orders(instrument_id)
+            return _Ok()
+
+        r = self._do("delete_orders", instrument_id, call, coro=remote)
         return None if r.success else r
 
 
@@ -472,6 +579,10 @@ class _LimitHandler(logging.Handler):
     def emit(self, record):
         try:
             msg = record.getMessage()
+            if "disconnect" in msg.lower() and "Notification [" not in msg:
+                # optibook's own reason (forced disconnect, closed connection), with our request rate then
+                self.g._event(None, "client_log", f"{record.levelname}: {msg[:300]}; {self.g.rate_detail()}")
+                return
             if "Notification [" not in msg:
                 return
             t = time.time_ns()
@@ -499,9 +610,13 @@ class _LimitHandler(logging.Handler):
 class Guard:
     def __init__(self, strategy, max_pos=30, max_loss=500.0, max_disconnects=2, max_actions_per_s=20,
                  log_dir="logs", pnl_every_s=1.0, duration_s=None, shutdown_timeout_s=10.0,
-                 exchange_factory=None, check_every_ms=100, loss_avg_s=0.0, max_realised_loss=None):
+                 exchange_factory=None, check_every_ms=100, loss_avg_s=0.0, max_realised_loss=None,
+                 end_at_ns=None, cancel_on_start=False):
         """exchange_factory: callable returning a new, unconnected Exchange. If given, every reconnect
-        uses a fresh client (a dropped client can keep stale state); if None, the same one reconnects."""
+        uses a fresh client (a dropped client can keep stale state); if None, the same one reconnects.
+        end_at_ns: absolute stop time (wall clock), so a restarted process keeps the original end.
+        cancel_on_start: delete every instrument's orders before the strategy's first pass (a restart after a
+        crash or stall: the previous process may have left resting orders this client does not know)."""
         self.strategy = strategy
         self.exchange_factory = exchange_factory
         self.trigger = (None, None)     # (exchange ts, local receive ns) of the message that woke this tick
@@ -524,6 +639,11 @@ class Guard:
         self.max_actions_per_s = max_actions_per_s
         self.pnl_every_ns = int(pnl_every_s * 1e9)
         self.duration_ns = int(duration_s * 1e9) if duration_s else None
+        self.end_at_ns = end_at_ns
+        self._replacing = False          # the client in use was closed for a forced reconnect
+        self._start_cancel = None if not cancel_on_start else True
+        self._force_reconnect = None     # reason, set by request_reconnect (feed stall, unanswered call)
+        self.watchdog = None             # live_runner.Watchdog, given grace during connect()
         self.shutdown_timeout_ns = int(shutdown_timeout_s * 1e9)
 
         os.makedirs(log_dir, exist_ok=True)
@@ -593,19 +713,39 @@ class Guard:
         self._rate.write([t, _utc(t), sent, refused, self.max_actions_per_s, by])
         self._rate_n = {}
 
-    def _event(self, ex, event, detail=""):
-        t = _clock(ex)
+    def _event(self, ex, event, detail="", console=True):
+        t = _clock(ex) if ex is not None else time.time_ns()
         self._events.write([t, _utc(t), event, detail])
-        print(f"[guard] {_utc(t)} {event} {detail}", file=sys.stderr, flush=True)
+        if console:
+            try:
+                print(f"[guard] {_utc(t)} {event} {detail}", file=sys.stderr, flush=True)
+            except Exception:     # a broken console must never stop trading
+                pass
+
+    def rate_detail(self):
+        """Requests we sent in the last 1 s and 250 ms (for disconnect diagnosis)."""
+        safe = self.safe
+        if safe is None:
+            return "rate n/a"
+        now = time.time_ns() if safe._live() else _clock(safe._ex)
+        sent = list(safe._sent)
+        return (f"sent last 1s {sum(1 for t in sent if t > now - 1_000_000_000)}, "
+                f"last 250ms {sum(1 for t in sent if t > now - BURST_MS * 1_000_000)}")
+
+    def request_reconnect(self, reason):
+        """Replace the client at the start of the next pass (a stalled feed or an unanswered call)."""
+        if self._force_reconnect is None:
+            self._force_reconnect = reason
 
     @property
     def hedged_breach_count(self):
         return len(self._hedged_reports)
 
     def _log_fills(self, ex):
+        reader = self.safe if self.safe is not None and self.safe._ex is ex else ex
         for inst in ex.get_positions():
             seen = self._seen_trades.setdefault(inst, deque(maxlen=1000))
-            for tr in ex.get_trade_history(inst):
+            for tr in reader.get_trade_history(inst):
                 if tr.trade_id in seen:
                     continue
                 seen.append(tr.trade_id)
@@ -704,7 +844,7 @@ class Guard:
         connected = ex.is_connected()
         if self._was_connected and not connected:
             self.disconnects += 1
-            self._event(ex, "disconnected", f"count {self.disconnects}")
+            self._event(ex, "disconnected", f"count {self.disconnects}; {self.rate_detail()}")
             if self.disconnects >= self.max_disconnects:
                 self._kill(ex, f"disconnected {self.disconnects} times")
         self._was_connected = connected
@@ -727,18 +867,36 @@ class Guard:
         exchange = self.exchange = self.exchange or exchange
         ex = self.safe
         self._check_connection(exchange)
-        if not exchange.is_connected():
-            exchange = self._reconnect(exchange)
+        if self._force_reconnect is None and self.feed is not None and exchange.is_connected():
+            silent = self.feed.silent_ns(time.time_ns())
+            if silent > FEED_STALL_NS:
+                self.request_reconnect(f"feed silent for {silent / 1e9:.1f} s")
+        if self._force_reconnect is not None:
+            reason, self._force_reconnect = self._force_reconnect, None
+            if not self._replacing:
+                self._event(exchange, "forced_reconnect", f"{reason}; {self.rate_detail()}")
+                self.disconnects += 1
+                self._was_connected = False
+                self._replacing = True
+                if self.disconnects >= self.max_disconnects:
+                    self._kill(exchange, f"disconnected {self.disconnects} times")
+                self._close_async(exchange)
+        if self._replacing or not exchange.is_connected():
+            exchange = self._reconnect(exchange, force=self._replacing)
             if exchange is None:
                 return
         now = _clock(exchange)
         if self.duration_ns is not None and now - self._start_ns >= self.duration_ns:
             self._kill(exchange, "duration reached")
+        if self.end_at_ns is not None and time.time_ns() >= self.end_at_ns:
+            self._kill(exchange, "end time reached")
         if self.kill_reason is not None:
             self._log_fills(exchange)
             self._log_social(exchange)
             self._pnl_check(exchange, now)
             self._shutdown_step(exchange)
+            return
+        if self._start_cancel is not None and not self._cancel_step(exchange):
             return
         try:
             self.strategy.on_tick(ex)
@@ -754,14 +912,47 @@ class Guard:
             self._log_social(exchange)
             self._pnl_check(exchange, now)
 
-    def _reconnect(self, old):
+    def _cancel_step(self, exchange):
+        """Restart: delete_orders on every instrument except plain stocks (the strategies rest no orders there),
+        within the rate limit. True when done."""
+        if self._start_cancel is True:
+            defs = exchange.get_instruments()
+            self._start_cancel = sorted(n for n, d in defs.items()
+                                        if getattr(d.instrument_type, "name", d.instrument_type) != "STOCK"
+                                        or n.endswith("_DUAL"))
+            self._event(exchange, "restart_cancel", f"{len(self._start_cancel)} instruments")
+        while self._start_cancel and self.safe.rate_available() > 0:
+            self.safe.delete_orders(self._start_cancel.pop())
+        if self._start_cancel:
+            return False
+        self._start_cancel = None
+        return True
+
+    def _close_async(self, old):
+        """Disconnect a client we are replacing without waiting on it: optibook's disconnect() blocks until its
+        loop answers, which a wedged loop never does."""
+        t = threading.Thread(target=self._close_quietly, args=(old,), daemon=True)
+        t.start()
+        t.join(DISCONNECT_WAIT_S)
+
+    @staticmethod
+    def _close_quietly(old):
+        try:
+            old.disconnect()
+        except BaseException:
+            pass
+
+    def _reconnect(self, old, force=False):
         """Reconnect with a fresh client. Blacklisted -> stop for good (retrying cannot help and may
-        extend the ban); other failures -> retry with backoff 1, 2, 4 ... 30 s."""
+        extend the ban); other failures -> retry with backoff 1, 2, 4 ... 30 s. force: the old client looks
+        connected but is not usable (it was closed by _close_async)."""
         now = time.time_ns()
         if (now < self._next_reconnect_ns
                 or self.safe.rolling_rate_available(EXCHANGE_REQUEST_LIMIT) < RECONNECT_REQUESTS):
             return None
         new = self.exchange_factory() if self.exchange_factory else old
+        if self.watchdog is not None:
+            self.watchdog.grace(6.0)
         try:
             new.connect()
         except Exception as e:
@@ -776,11 +967,8 @@ class Guard:
             self._next_reconnect_ns = now + int(self._reconnect_wait_s * 1e9)
             self._reconnect_wait_s = min(30.0, self._reconnect_wait_s * 2)
             return None
-        if new is not old:
-            try:
-                old.disconnect()
-            except Exception:
-                pass
+        if new is not old and not force:
+            self._close_async(old)
         self.exchange = new
         self.safe._ex = new
         self.safe._inflight = {}
@@ -797,6 +985,7 @@ class Guard:
             self.feed.attach(new)
         self._reconnect_wait_s = 1.0
         self._was_connected = True
+        self._replacing = False
         self._event(new, "reconnected", "fresh client" if new is not old else "same client")
         return new
 
