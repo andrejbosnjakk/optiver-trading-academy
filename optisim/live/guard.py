@@ -248,7 +248,9 @@ DISCONNECT_WAIT_S = 1.0             # closing a dropped client may hang on its l
 
 
 def burst_cap(per_second):
-    return max(1, int(BURST_FRAC * per_second + 0.5))
+    """Requests allowed per BURST_MS: 20/s -> 6, 22/s -> 6, 24/s -> 7 (rounded down: run20 was disconnected at 24
+    in the second with 6 in the last 250 ms by our own count)."""
+    return max(1, int(BURST_FRAC * per_second))
 
 
 def _snapshot(seq):

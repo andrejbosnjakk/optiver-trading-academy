@@ -33,6 +33,17 @@ def test_trigger_and_size():
     assert m.opportunities(ctx([(9.96, 100)], [(9.90, 10)])) == []   # only 0.04 from fair
 
 
+def test_price_at_level_and_levels():
+    """run20: IOCs at fair - X with X = 0.03 earned 0.049/lot. Priced at the detected level, X only gates."""
+    m = make(edge=0.08, levels=(0.08, 0.10, 0.12), price_at_level=True)
+    assert m.LEVELS == (0.08, 0.10, 0.12)
+    o = m.opportunities(ctx([(9.90, 60), (9.91, 70)], [(9.80, 10)]))
+    assert len(o) == 1 and abs(o[0].price - 9.90) < 1e-9 and o[0].size == 60   # only the detected level
+    assert m.opportunities(ctx([(9.93, 60)], [(9.80, 10)])) == []              # 0.07 < X = 0.08
+    o = m.opportunities(ctx([(9.90, 100)], [(10.09, 25), (10.08, 40)]))
+    assert [x.side for x in o] == ["bid", "ask"] and abs(o[1].price - 10.09) < 1e-9 and o[1].size == 25
+
+
 def test_sell_side_and_skew():
     m = make(edge=0.05, skew=0.001)
     # long 50: fair shifts to 9.95, so a bid at 10.00 is enough to sell, and an ask at 9.94 is not enough to buy
@@ -186,3 +197,14 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_bandit_arms_from_levels():
+    m = Bot625Taker(stocks="MU", bandit=True, arm_after_s=0, levels=(0.08, 0.10, 0.12))
+    m.setup({"MU": None})
+    assert m.x["MU"] in (0.08, 0.10, 0.12)
+
+
+def test_burst_cap_rounds_down():
+    from optisim.live.guard import burst_cap
+    assert (burst_cap(20), burst_cap(22), burst_cap(24)) == (6, 6, 7)

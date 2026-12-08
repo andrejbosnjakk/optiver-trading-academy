@@ -119,7 +119,10 @@ class _TakerPending:
         self.orders = []                 # (stock, side, requested, oid, deadline, replied_ns, sent_ns)
         self.fence_ns = fence_ns
         self.watch = []                  # (stock, oid, filled at release, watch until, release ns)
-        self.resolution_ns = []          # send -> release (or -> last fill), per IOC with a known outcome
+        self.resolution_ns = []          # send -> release: the reply + fence (fully filled: the reply), per IOC
+        self.check_lag_ns = []           # release -> the next room check that applied it (when the taker next
+        #                                  needed room: run20's "send->release" p50 146 ms measured this lag)
+        self.snapshot_misses = 0         # execution-loop snapshots that timed out (room 0 for that check)
         self.late_fills = 0
         self.expired = 0
 
@@ -128,6 +131,11 @@ class _TakerPending:
 
     def needs_trades(self):
         return bool(self.orders or self.watch)
+
+    def _resolved(self, sent, released, now):
+        if sent is not None:
+            self.resolution_ns.append(max(0, released - sent))
+            self.check_lag_ns.append(max(0, now - released))
 
     def bounds(self, positions, working, trades, now, log):
         totals = defaultdict(int)
@@ -150,12 +158,10 @@ class _TakerPending:
             filled = totals[stock, oid]
             unfilled = max(0, requested - filled)
             if not unfilled:
-                if sent is not None:
-                    self.resolution_ns.append(max(0, now - sent))
+                self._resolved(sent, now if replied is None else min(now, replied), now)
                 continue
             if replied is not None and now >= replied + self.fence_ns:
-                if sent is not None:
-                    self.resolution_ns.append(max(0, now - sent))
+                self._resolved(sent, replied + self.fence_ns, now)
                 watch.append((stock, oid, filled, now + IOC_WATCH_NS, now))
                 continue
             if now >= deadline:
@@ -1144,8 +1150,14 @@ class Bot625Taker(Module):
     LEVELS = (0.03, 0.05, 0.08)
 
     def __init__(self, edge=0.05, size=0, skew=0.0005, stocks=None, bandit=True, epoch_s=10.0, half_life=6.0,
-                 markout_s=2.0, cooldown_ms=25.0, keep_log=False, arm_after_s=60.0):
+                 markout_s=2.0, cooldown_ms=25.0, keep_log=False, arm_after_s=60.0, levels=None,
+                 price_at_level=False):
         self.edge, self.size, self.skew = edge, int(size), skew
+        if levels is not None:
+            self.LEVELS = tuple(sorted(levels))
+        # price_at_level: the IOC's limit is the detected off-fair level's price (fills only there or better),
+        # not fs -/+ X; X stays the detection threshold
+        self.price_at_level = price_at_level
         self.arm_ns = int(arm_after_s * 1e9)
         self.armed = self.arm_ns <= 0
         self.arm_at = None                  # ns of the next arming check
@@ -1265,7 +1277,10 @@ class Bot625Taker(Module):
                     self.det.pop((s, side), None)
                     continue
                 opp_side = "ask" if side == "bid" else "bid"
-                vol = sum(q.volume for q in lv if ok(q.price, lim))
+                if self.price_at_level:
+                    lim, vol = lv[0].price, lv[0].volume
+                else:
+                    vol = sum(q.volume for q in lv if ok(q.price, lim))
                 meta = dict(fair=f, x=x, best=lv[0].price, vol=vol, src=ctx.quote_src(s, opp_side, lv[0].price),
                             age=ctx.quote_age(s, opp_side, lv[0].price))
                 why = None
@@ -1911,6 +1926,7 @@ class FVEngine:
                  taker_arm_after_s=None, taker_request_reserve=0, taker_rank_value=False,
                  mu_uber_shared_cap=False, allow_live_sap_taker=False, taker_sndk_cap=None,
                  pltr_sndk_shared_cap=False, option_budget_per_s=None, timing=False, fast_taker=False,
+                 taker_levels=None, taker_price_at_level=False,
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
@@ -1928,6 +1944,8 @@ class FVEngine:
         option_budget_per_s: option_mm / option_take may use at most this many requests per rolling second, and
         none while 625-taker detections are waiting for budget (option hedges are not limited).
         timing: record the CPU time of each part of a pass and pass start -> first 625 IOC send (timing_summary()).
+        taker_levels: the 625 taker's bandit arms X (comma list, e.g. "0.08,0.10,0.12"); also its minimum edge.
+        taker_price_at_level: 625 IOCs priced at the detected level (see Bot625Taker.price_at_level).
         fast_taker: right after the fair update, before fills, hedges, other modules, quote ranking and logging,
         detect 625 opportunities on a context of the taker stocks only and send their IOCs (risk checks unchanged);
         the rest of the pass follows.
@@ -2024,6 +2042,13 @@ class FVEngine:
             for module in self.modules:
                 if module.name == Bot625Taker.name:
                     module.stocks_arg = self.taker_stocks
+        if taker_levels is not None or taker_price_at_level:
+            levels = (tuple(float(x) for x in str(taker_levels).split(",")) if taker_levels is not None else None)
+            for module in self.modules:
+                if module.name == Bot625Taker.name:
+                    if levels is not None:
+                        module.LEVELS = tuple(sorted(levels))
+                    module.price_at_level = bool(taker_price_at_level)
         if taker_arm_after_s is not None:
             for module in self.modules:
                 if module.name == Bot625Taker.name:
@@ -2757,6 +2782,7 @@ class FVEngine:
         if reader is not None:
             snapshot = reader(stocks, self._taker_pending.needs_trades())
             if snapshot is None:
+                self._taker_pending.snapshot_misses += 1
                 return None
             stamp, positions, working, books, trades = snapshot
         else:  # standalone SimExchange returns only after positions and fills settle
@@ -2855,10 +2881,14 @@ class FVEngine:
             self._next_resolution_log = now + 60_000_000_000
             log = getattr(self._ex, "log_taker_recovery", None)
             if log is not None:
-                times = sorted(pending.resolution_ns)
-                q = lambda f: times[min(len(times) - 1, int(f * len(times)))] / 1e6
-                log("taker_ioc_resolution", f"n {len(times)}; send->release ms p50 {q(.5):.1f} p90 {q(.9):.1f} "
-                                            f"p99 {q(.99):.1f}; late fills {pending.late_fills}; "
+                def q(values, f):
+                    values = sorted(values)
+                    return values[min(len(values) - 1, int(f * len(values)))] / 1e6
+                times, lag = pending.resolution_ns, pending.check_lag_ns
+                log("taker_ioc_resolution", f"n {len(times)}; send->release ms p50 {q(times, .5):.1f} "
+                                            f"p90 {q(times, .9):.1f} p99 {q(times, .99):.1f}; next room check after "
+                                            f"release ms p50 {q(lag, .5):.1f} p90 {q(lag, .9):.1f}; snapshot "
+                                            f"timeouts {pending.snapshot_misses}; late fills {pending.late_fills}; "
                                             f"expired {pending.expired}; fence {pending.fence_ns / 1e6:.0f} ms")
         if self.ctl is None or now < getattr(self, "_next_slow", 0):
             return
