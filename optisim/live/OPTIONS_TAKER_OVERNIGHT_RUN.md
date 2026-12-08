@@ -23,7 +23,7 @@ mkdir optibook_live16 &&
       --param band=40,70 --param idx_band=40,70 --param bandit=true \
       --param epoch_s=10 --param bandit_hl=6 --param log_dir=logs16 \
       --max-pos 100 --max-actions-per-s 20 --max-loss 5000 \
-      --loss-avg-s 20 --max-disconnects 10 --log-dir logs16 --duration-s 28800 \
+      --loss-avg-s 20 --max-disconnects 2 --log-dir logs16 --duration-s 28800 \
       2>&1 | tee logs16/console.log
     status=$?
     tar -czf /home/workspace/logs16.tar.gz logs16 || exit 1
@@ -31,4 +31,4 @@ mkdir optibook_live16 &&
   )
 ```
 
-Download `/home/workspace/logs16.tar.gz` when the run stops. A 5,000 drawdown in the 20-second average or ten disconnects can stop the run early. Compare the marked PnL change with the baseline and check `limits.csv`, `events.csv`, taker fills and markouts. For a recovery event, compare the settlement pause, reported-stock quarantine and resumed orders against taker fills and marked PnL.
+Download `/home/workspace/logs16.tar.gz` when the run stops. A 5,000 drawdown in the 20-second average or two disconnects can stop the run early. Compare the marked PnL change with the baseline and check `limits.csv`, `events.csv`, taker fills and markouts. For a recovery event, compare the settlement pause, reported-stock quarantine and resumed orders against taker fills and marked PnL.

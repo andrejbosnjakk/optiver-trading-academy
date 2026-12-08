@@ -46,6 +46,8 @@ HEDGED_LIMIT = 90
 TAKER_RECOVERY_CAP = 45
 TAKER_CAP_NS = 5_000_000_000
 TAKER_REPEAT_NS = 30_000_000_000
+MU_UBER_LIMIT = 95
+MU_UBER_STOCKS = ("MU", "UBER")
 ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625}
 
 
@@ -91,6 +93,52 @@ class _HedgedExposure:
         sign = 1 if side == "bid" else -1
         for stock, weight in self.legs.get(inst, ()):
             bounds[stock] = bounds.get(stock, 0.0) + sign * weight * volume
+
+
+class _TakerPending:
+    """Track IOC fills and working orders for the explicitly guarded taker stocks."""
+
+    def __init__(self):
+        self.orders = []
+
+    def reserve(self, stock, side, volume, order_id, deadline):
+        self.orders.append((stock, side, volume, order_id, deadline))
+
+    def bounds(self, positions, working, trades, now, log):
+        totals = defaultdict(int)
+        for stock, history in trades.items():
+            for trade in history:
+                totals[stock, trade.order_id] += trade.volume
+        pending = []
+        extra = defaultdict(int)
+        for stock, side, requested, oid, deadline in self.orders:
+            unfilled = max(0, requested - totals[stock, oid])
+            if not unfilled:
+                continue
+            if now >= deadline:
+                log("taker_ioc_expired", f"{stock} {side} order {oid}; {unfilled} lots unconfirmed")
+                continue
+            pending.append((stock, side, requested, oid, deadline))
+            seen = working[stock].get(oid)
+            extra[stock, side] += max(0, unfilled - (seen.volume if seen and seen.side == side else 0))
+        self.orders = pending
+        bounds = {}
+        for stock, orders in working.items():
+            pos = positions.get(stock, 0)
+            low = pos - extra[stock, "ask"] - sum(o.volume for o in orders.values() if o.side == "ask")
+            high = pos + extra[stock, "bid"] + sum(o.volume for o in orders.values() if o.side == "bid")
+            bounds[stock] = (pos, low, high)
+        return bounds
+
+
+def _taker_book_mid(book):
+    if book and book.bids and book.asks:
+        bid, ask = book.bids[0].price, book.asks[0].price
+        if 0 < bid <= ask and math.isfinite(ask):
+            return (bid + ask) / 2
+    return None
+
+
 def _timestamp_ns(stamp):
     stamp = stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
     return round(stamp.timestamp() * 1e9)
@@ -1807,6 +1855,7 @@ class FVEngine:
                  drop_duals="ASML_DUAL:8,SAP_DUAL:12", fair_drop_625=True, fair_source="books", risk_cap=85.0,
                  taker_stocks=None, taker_position_cap=None,
                  taker_arm_after_s=None, taker_request_reserve=0, taker_rank_value=False,
+                 mu_uber_shared_cap=False, allow_live_sap_taker=False, taker_sndk_cap=None,
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
@@ -1816,6 +1865,9 @@ class FVEngine:
         taker_arm_after_s overrides the taker's detection-only start. taker_request_reserve keeps
         rolling-second slots free of routine quotes. taker_rank_value reorders competing 625 takes
         among themselves by executable displayed lots and edge less 0.002 per lot.
+        mu_uber_shared_cap enables the modeled shared ±95 limit for MU/UBER. Unconfirmed IOC
+        volume remains reserved through hedge_wait_ms and needs a fresh execution-loop snapshot
+        to expire. allow_live_sap_taker and taker_sndk_cap are separate live whitelist opt-ins.
         A hedged-limit notice pauses the taker for settlement, then unquarantined stocks resume.
         Reported taker stocks have a temporary cap; unattributed notices temporarily cap all stocks.
         band: (lo, hi) group-delta band, e.g. (20, 50): the X group delta (X, X_DUAL, futures * exp(r tau))
@@ -1878,6 +1930,14 @@ class FVEngine:
             modules = [MODULES[k](**(v or {})) for k, v in modules.items()]
         self.modules = modules
         self.taker_position_cap = taker_position_cap
+        if taker_sndk_cap is not None and (type(taker_sndk_cap) is not int or not 1 <= taker_sndk_cap <= 45):
+            raise ValueError("taker_sndk_cap must be an integer from 1 to 45")
+        self.taker_sndk_cap = taker_sndk_cap
+        self.allow_live_sap_taker = allow_live_sap_taker
+        self.mu_uber_shared_cap = mu_uber_shared_cap
+        self._taker_risk_stocks = ()
+        self._taker_pending = _TakerPending()
+        self._taker_risk_snapshot = None
         self.taker_stocks = (tuple(s.strip() for s in taker_stocks.split(",") if s.strip())
                              if isinstance(taker_stocks, str) else taker_stocks)
         if (type(taker_request_reserve) is not int or taker_request_reserve < 0
@@ -1942,11 +2002,16 @@ class FVEngine:
     def _setup(self, exchange):
         if not hasattr(exchange, "sim_time_ns") and any(m.name == Bot625Taker.name for m in self.modules):
             allowed = set(Bot625Taker.STOCKS) - {"SNDK"}
+            if self.taker_sndk_cap is not None:
+                allowed.add("SNDK")
+            if self.allow_live_sap_taker:
+                allowed.add("SAP")
             if (not self.taker_stocks or not set(self.taker_stocks) <= allowed
                     or not isinstance(self.taker_position_cap, int)
                     or not 1 <= self.taker_position_cap <= HEDGED_LIMIT
                     or not hasattr(exchange, "hedged_reports_since")):
-                raise ValueError("live bot625_taker requires a guarded stock list excluding SNDK and an explicit position cap")
+                raise ValueError("live bot625_taker requires a guarded stock list and explicit position cap; "
+                                 "SAP and SNDK require their own opt-ins")
         self.defs = exchange.get_instruments()
         for m in self.modules:
             if isinstance(m, _OptionStrategy):
@@ -1990,6 +2055,22 @@ class FVEngine:
         taker = [s for m in self.modules if isinstance(m, Bot625Taker) for s in m.stocks]
         self.fair.setup(self.defs, needed | set(taker), self.index_weights, ages=taker)
         self._mods = {m.name: m for m in self.modules}
+        taker = self._mods.get(Bot625Taker.name)
+        if taker is not None:
+            if self.mu_uber_shared_cap and not set(MU_UBER_STOCKS) <= set(taker.stocks):
+                raise ValueError("mu_uber_shared_cap requires both MU and UBER")
+            risk_stocks = list(MU_UBER_STOCKS) if self.mu_uber_shared_cap else []
+            if self.taker_sndk_cap is not None and "SNDK" in taker.stocks:
+                risk_stocks.append("SNDK")
+            self._taker_risk_stocks = tuple(risk_stocks)
+            if risk_stocks and self.taker_position_cap is None:
+                raise ValueError("guarded taker limits require taker_position_cap")
+            allowed = {"dual_arb", "stock_futures", "fut_mm", "idx_mm", "option_mm", "option_take", Bot625Taker.name}
+            if risk_stocks and (any(m.name not in allowed for m in self.modules)
+                                or any(s in self._grp_of for s in risk_stocks)):
+                raise ValueError("guarded taker limits require standalone stocks and the supported modules")
+            if risk_stocks and not hasattr(exchange, "taker_execution_snapshot") and not hasattr(exchange, "sim_time_ns"):
+                raise ValueError("guarded taker limits require an execution snapshot")
         self._slow_mods = [m for m in self.modules if hasattr(m, "slow")]
         if mm:
             self.ctl = FloorControl(self, mm, bandit=self.bandit, fixed_level=self.fixed_level,
@@ -2365,6 +2446,7 @@ class FVEngine:
     def on_tick(self, exchange):
         self._ex = exchange
         self._pc = None
+        self._taker_risk_snapshot = None
         if self.defs is None:
             self._setup(exchange)
         now = now_ns(exchange)
@@ -2446,21 +2528,26 @@ class FVEngine:
                                        f"{len(reports)} notice(s); settlement pause {self.hedge_wait_ns / 1e6:g}ms")
             for received, reported in reports:
                 recognized = reported & self.defs.keys()
-                stocks = sorted(recognized & eligible)
+                stocks = recognized & eligible
+                if "PLTR" in recognized and "SNDK" in self._taker_risk_stocks:
+                    stocks.add("SNDK")
                 if recognized and not stocks:
                     self._ex.log_taker_recovery("taker_notice",
                                                f"recognized non-taker: {','.join(sorted(recognized))}; settlement only")
                     continue
                 received = now if received is None else min(received, now)
-                for stock in stocks or [None]:
+                for stock in sorted(stocks) or [None]:
                     previous = self._taker_last_report.get(stock)
                     repeat = previous is not None and 0 <= received - previous <= TAKER_REPEAT_NS
                     cap_ns = TAKER_REPEAT_NS if repeat else TAKER_CAP_NS
                     deadline = max(self._taker_cap_until.get(stock, 0), self._taker_pause_until + cap_ns)
                     self._taker_last_report[stock] = received
                     self._taker_cap_until[stock] = deadline
-                    label = f"reported stock {stock}" if stock is not None else "unattributed; all taker stocks"
-                    cap = min(self.taker_position_cap, TAKER_RECOVERY_CAP)
+                    if stock == "SNDK" and stock not in recognized:
+                        label = "PLTR report; precautionary SNDK cap"
+                    else:
+                        label = f"reported stock {stock}" if stock is not None else "unattributed; all taker stocks"
+                    cap = self._taker_cap(stock) if stock else min(self.taker_position_cap, TAKER_RECOVERY_CAP)
                     self._ex.log_taker_recovery("taker_cap", f"{label}; cap {cap} until {deadline} ns")
         elif self._taker_pause_until and now >= self._taker_pause_until:
             self._taker_pause_until = 0
@@ -2471,18 +2558,68 @@ class FVEngine:
                 label = f"reported stock {stock}" if stock is not None else "unattributed; all taker stocks"
                 self._ex.log_taker_recovery("taker_cap_released", label)
 
-    def _taker_trial_room(self, inst, side):
+    def _taker_cap(self, inst):
+        cap = self.taker_position_cap
+        if inst == "SNDK" and self.taker_sndk_cap is not None:
+            sndk = self.taker_sndk_cap // 2 if inst in self._taker_cap_until else self.taker_sndk_cap
+            cap = min(cap, sndk)
+        if inst in self._taker_cap_until or None in self._taker_cap_until:
+            cap = min(cap, TAKER_RECOVERY_CAP)
+        return cap
+
+    def _read_taker_risk(self):
+        stocks = self._taker_risk_stocks
+        reader = getattr(self._ex, "taker_execution_snapshot", None)
+        if reader is not None:
+            snapshot = reader(stocks, bool(self._taker_pending.orders))
+            if snapshot is None:
+                return None
+            stamp, positions, working, books, trades = snapshot
+        else:  # standalone SimExchange returns only after positions and fills settle
+            stamp = now_ns(self._ex)
+            positions = self._ex.get_positions()
+            working = {s: self._ex.get_outstanding_orders(s) for s in stocks}
+            books = {s: self._ex.get_last_price_book(s) for s in stocks}
+            trades = {}
+        log = getattr(self._ex, "log_taker_recovery", None)
+        bounds = self._taker_pending.bounds(positions, working, trades, stamp, log)
+        return bounds, books
+
+    def _taker_trial_room(self, inst, side, refresh_risk=False):
+        if inst not in self._taker_risk_stocks:
+            return self._taker_recovery_room(inst, side)
+        if refresh_risk or self._taker_risk_snapshot is None:
+            self._taker_risk_snapshot = self._read_taker_risk()
+        room = self._taker_recovery_room(inst, side)
+        if room <= 0 or self._taker_risk_snapshot is None:
+            return 0
+        bounds, books = self._taker_risk_snapshot
+        direction = 2 if side == "bid" else 1
+        sign = 1 if side == "bid" else -1
+        cap = self._taker_cap(inst)
+        if abs(bounds[inst][0]) > cap:
+            cap = 0  # an over-cap position can only reduce to flat
+        room = min(room, max(0, cap - sign * bounds[inst][direction]))
+        if inst == "SNDK" or room <= 0:
+            return room
+        mu_mid, uber_mid = (_taker_book_mid(books[s]) for s in MU_UBER_STOCKS)
+        if mu_mid is None or uber_mid is None:
+            return 0
+        weight = .81 * uber_mid / mu_mid
+        worst = bounds["MU"][direction] + weight * bounds["UBER"][direction]
+        coefficient = 1.0 if inst == "MU" else weight
+        return min(room, max(0, math.floor((MU_UBER_LIMIT - sign * worst) / coefficient + 1e-9)))
+
+    def _taker_recovery_room(self, inst, side):
         if self.taker_position_cap is None:
             return float("inf")
         sign = 1 if side == "bid" else -1
         now = now_ns(self._ex)
         self._update_taker_recovery(now)
-        cap = self.taker_position_cap
+        cap = self._taker_cap(inst)
         if self._taker_breaches_seen:
             if now < self._taker_pause_until:
                 return 0
-            if inst in self._taker_cap_until or None in self._taker_cap_until:
-                cap = min(cap, TAKER_RECOVERY_CAP)
             pos = self._ex.get_positions().get(inst, 0)
             if abs(pos) > cap:
                 if now < self._taker_ioc_until.get(inst, 0):
@@ -2824,7 +2961,9 @@ class FVEngine:
                         break
             if plan_ok is not None and size >= 1 and o.module == Bot625Taker.name:
                 # A notice can arrive while sizing. Refresh immediately before reserving and sending.
-                size = min(size, self._taker_trial_room(o.instrument, o.side))
+                room = (self._taker_trial_room(o.instrument, o.side, refresh_risk=True)
+                        if o.instrument in self._taker_risk_stocks else self._taker_trial_room(o.instrument, o.side))
+                size = min(size, room)
             if plan_ok is None or size < 1:
                 skip(o, "limit")
                 continue
@@ -2835,6 +2974,12 @@ class FVEngine:
                 self._exposure().reserve(o.instrument, o.side, size)
             r = self._send(exchange, exchange.insert_order, o.instrument, price=o.price, volume=size, side=o.side,
                            order_type="ioc")
+            if o.module == Bot625Taker.name and o.instrument in self._taker_risk_stocks:
+                self._taker_risk_snapshot = None
+                if (not hasattr(exchange, "sim_time_ns")
+                        and (r.success or str(getattr(r, "error_reason", "")).startswith("failed:"))):
+                    self._taker_pending.reserve(o.instrument, o.side, size, getattr(r, "order_id", None),
+                                                now_ns(exchange) + self.hedge_wait_ns)
             self.stats[o.module]["takes"] += 1
             self.stats[o.module]["edge_sum"] += o.edge
             if isinstance(module, OptionTake) and size > module.size:

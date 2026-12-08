@@ -322,6 +322,36 @@ class SafeExchange:
     def log_taker_recovery(self, event, detail):
         self._g._event(self._ex, event, detail)
 
+    def taker_execution_snapshot(self, stocks, include_trades):
+        """Local snapshot on the execution loop, after each trade's accounting update."""
+        ex = self._ex
+
+        def snapshot():
+            return (_clock(ex), ex.get_positions(), {s: ex.get_outstanding_orders(s) for s in stocks},
+                    {s: ex.get_last_price_book(s) for s in stocks},
+                    {s: ex.get_trade_history(s) for s in stocks} if include_trades else {})
+
+        if hasattr(ex, "sim_time_ns"):
+            return snapshot()
+        wrapper = getattr(ex, "_wrapper", None)
+        if wrapper is None or not wrapper.get_loop().is_running() or not ex.is_connected():
+            return None
+
+        async def read():
+            return snapshot()
+
+        task = read()
+        try:
+            future = asyncio.run_coroutine_threadsafe(task, wrapper.get_loop())
+        except RuntimeError:
+            task.close()
+            return None
+        try:
+            return future.result(timeout=.020)
+        except TimeoutError:
+            future.cancel()
+            return None
+
     def count_requests(self, n):
         """Requests sent outside the order API (connect: login + subscriptions)."""
         now = _clock(self._ex)
