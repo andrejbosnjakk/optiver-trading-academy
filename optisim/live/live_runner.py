@@ -279,6 +279,10 @@ def main(argv=None):
     faulthandler.enable(file=sys.stderr, all_threads=True)
     if hasattr(signal, "SIGUSR1"):
         faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
+    def _stop(signum, frame):
+        raise KeyboardInterrupt               # stop.sh sends SIGTERM: same clean shutdown as Ctrl+C
+    signal.signal(signal.SIGINT, signal.default_int_handler)   # background launch starts with SIGINT ignored
+    signal.signal(signal.SIGTERM, _stop)
     print(f"pid {os.getpid()}: kill -USR1 {os.getpid()} dumps all thread stacks"
           f"{'; console relayed to ' + os.path.join(log_dir, 'console.log') if console else ''}", file=sys.stderr)
     guard, a = build(argv)
