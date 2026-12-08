@@ -100,7 +100,8 @@ def build(argv=None):
     return guard, a
 
 
-RESTART_EXIT = 75                     # RUN.txt restarts the process on this exit code
+RESTART_EXIT = 75                             # RUN.txt restarts the process on this exit code
+FIRST_PASS_GRACE_S = 15.0
 
 
 class Console:
@@ -228,10 +229,14 @@ def run(exchange, guard, tick_ms=0, poll=False, idle_ms=50, watchdog=None, gc_pa
         else:
             feed = None              # no optibook info client (e.g. a sim): fall back to polling
     print(f"loop: {'event-driven' if feed else f'tick {tick_ms} ms' if tick_ns else 'polling'}", file=sys.stderr)
+    first = True
     try:
         while not guard.stopped:
             if watchdog is not None:
                 watchdog.beat()
+                if first:            # setup and a restart's order cancels: never mistaken for a stall
+                    watchdog.grace(FIRST_PASS_GRACE_S)
+                    first = False
             if feed is not None:
                 guard.trigger = feed.wait(idle_ms / 1e3)
             guard.on_tick(exchange)

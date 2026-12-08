@@ -198,6 +198,24 @@ def test_blocked_thread():
     print(f"ok blocked thread: stacks dumped, restart exit {took:.2f} s after the block")
 
 
+def test_slow_first_pass_is_not_a_stall():
+    """Setup or a restart's cancels can make the first pass long: within the first-pass grace, no restart."""
+    FakeExchange.made = []
+    first = FakeExchange()
+    d = tempfile.mkdtemp(prefix="first")
+    g = Guard(Strat(block_at=0.0), max_pos=10**6, max_actions_per_s=20, log_dir=d, duration_s=30.0,
+              exchange_factory=lambda: FakeExchange())
+    fired = threading.Event()
+    wd = live_runner.Watchdog(g, 3.0, 3.5, exit_fn=fired.set, period_s=0.05)
+    first.connect()
+    wd.start()
+    threading.Thread(target=live_runner.run, args=(first, g), kwargs=dict(watchdog=wd), daemon=True).start()
+    assert not fired.wait(9.0), "watchdog fired during the first pass"
+    wd.stop()
+    g._kill(first, "test over")
+    print("ok slow first pass: 8 s first pass, no restart")
+
+
 def test_console_never_blocks():
     """stderr is a pipe nobody reads (a browser terminal that stopped): 2 MB of output must not block."""
     d = tempfile.mkdtemp(prefix="console")
@@ -232,5 +250,6 @@ if __name__ == "__main__":
     test_feed_stall()
     test_blocked_call()
     test_blocked_thread()
+    test_slow_first_pass_is_not_a_stall()
     test_console_never_blocks()
     print("PASS")
