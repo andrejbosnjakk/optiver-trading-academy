@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Start a run, detached from the terminal (closing the tab does not stop it).
-#   bash live20/start.sh [minutes=60] [rate=24]
-# The final round:  bash live20/start.sh 10
+#   bash live21a/start.sh [minutes=60] [rate=22]
+# The final round:  bash live21a/start.sh 10
 HERE="$(cd "$(dirname "$0")" && pwd)"
-MIN="${1:-60}"; RATE="${2:-24}"
+MIN="${1:-60}"; RATE="${2:-22}"
 PIDF=/home/workspace/.optibook_run.pid
 if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
   echo "A run is already active (loop pid $(cat "$PIDF")). Stop it first: bash $HERE/stop.sh"; exit 1

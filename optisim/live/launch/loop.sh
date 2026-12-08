@@ -12,6 +12,7 @@ while :; do
     --param mu_uber_shared_cap=true --param allow_live_sap_taker=true --param pltr_sndk_shared_cap=true \
     --param taker_arm_after_s=0 --param taker_request_reserve=2 --param taker_rank_value=true \
     --param option_budget_per_s=2 --param fast_taker=true \
+    --param taker_price_at_level=true \
     --param position_limit=95 --param max_actions_per_s="$RATE" \
     --param band=40,70 --param idx_band=40,70 --param bandit=true \
     --param epoch_s=10 --param bandit_hl=6 --param log_dir=logs \
