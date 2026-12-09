@@ -68,6 +68,17 @@ VARIANTS = {
     "O": O, "AO": A + O, "BO": B + O, "BPO": B + P + O, "APO": A + P + O, "CPO": C + P + O,
 }
 
+_R = VARIANTS["L22R"]
+_MODS = next(a for a in live21a_args() if a.startswith("modules="))
+VARIANTS.update({
+    "L22RF": _R + (_MODS + ",fut_bot_taker",),
+    "L22RT": _R + ("select_tiers=true",), "L22RD": _R + ("requote_delete_all=true",),
+})
+VARIANTS.update({
+    "L22RFT": VARIANTS["L22RF"] + ("select_tiers=true",), "L22RFD": VARIANTS["L22RF"] + ("requote_delete_all=true",),
+    "L22RFTD": VARIANTS["L22RF"] + ("select_tiers=true", "requote_delete_all=true"),
+})
+
 
 def peak(times, span):
     from collections import deque
@@ -124,6 +135,7 @@ def run_one(variant, start_text, base_ex, latency):
             return [r for r in csv.DictReader(f) if int(r["time_ns"]) < end]
 
     taker = rows("taker")
+    fut_taker = rows("fut_taker")
     sent_src = Counter(r["src"] for r in rows("detections") if r["outcome"].startswith("sent"))
     outcomes = Counter("sent" if r["outcome"].startswith("sent") else "refused" if r["outcome"].startswith("refused")
                        else r["outcome"] for r in rows("detections"))
@@ -142,6 +154,15 @@ def run_one(variant, start_text, base_ex, latency):
         hedge_cost=round(hedge_cost, 1), fut_mm_net=round(fut.get("edge_lots", 0.0) - hedge_cost, 1),
         idx_mm_edge=round(stats.get("idx_mm", {}).get("edge_lots", 0.0), 1),
         requests=len(actions), quote_requests=sum(1 for a in actions if a[3] in quoted),
+        req_tier={"hedge": sum(1 for a in actions if a[8] == "ioc" and a[3] in ("ASML", "SAP")),
+                  "ioc": sum(1 for a in actions if a[8] == "ioc" and a[3] not in ("ASML", "SAP")),
+                  "quote": sum(1 for a in actions if a[8] != "ioc")},
+        delete_orders=sum(1 for a in actions if a[2] == "delete_orders"),
+        fut_taker_iocs=len(fut_taker), fut_taker_lots=sum(int(r["filled"]) for r in fut_taker),
+        fut_taker_edge=round(sum(float(r["edge"]) for r in fut_taker), 1),
+        fut_taker_markout=round(sum(float(r["markout"]) for r in fut_taker), 1),
+        fut_taker_got_zero=round(sum(int(r["got_zero"]) for r in fut_taker) / max(1, len(fut_taker)), 3),
+        taker_got_zero=round(sum(int(r["got_zero"]) for r in taker) / max(1, len(taker)), 3),
         peak_1s=peak((a[0] for a in actions), NS), peak_250ms=peak((a[0] for a in actions), NS // 4),
         hedged_cuts=ex.violations.get("hedged_cut"), hedged_cost=round(getattr(ex, "hedged_cost", 0.0), 1),
         hedged_cuts_by=getattr(ex, "hedged_cuts_by", None),
@@ -265,10 +286,20 @@ def main_report(variants, latency):
             rows.append(r)
     df = pd.DataFrame(rows)
     df["taker_lots_min"] = df.taker_lots / 10
+    for k in ("req_tier",):
+        if k in df:
+            for t in ("hedge", "ioc", "quote"):
+                df[f"rps_{t}"] = df[k].map(lambda d: (d or {}).get(t, 0) / 600)
+    for k in ("fut_taker_edge", "fut_taker_markout"):
+        if k in df:
+            df[k + "_h"] = df[k] * 6
+    if "taker_edge" in df:
+        df["taker_edge_h"] = df.taker_edge * 6
     if "group_notices" in df:
         df["asml_notices"] = df.group_notices.map(lambda d: (d or {}).get("ASML", 0))
         df["hedge_cost_h"] = df.hedge_cost * 6
-    cols = ["pnl", "asml_notices", "group_cut_cost", "hedge_cost_h", "fut_mm_fills", "option_edge", "taker_lots_min", "taker_edge", "det_sent", "det_budget", "det_group", "det_cooldown",
+    cols = ["pnl", "taker_edge_h", "taker_got_zero", "fut_taker_edge_h", "fut_taker_markout_h", "fut_taker_got_zero",
+            "rps_hedge", "rps_ioc", "rps_quote", "delete_orders", "asml_notices", "group_cut_cost", "hedge_cost_h", "fut_mm_fills", "option_edge", "taker_lots_min", "taker_edge", "det_sent", "det_budget", "det_group", "det_cooldown",
             "det_limit", "fut_mm_net", "fut_mm_edge", "hedge_cost", "idx_mm_edge", "requests", "quote_requests",
             "hedged_cuts", "hedged_cost"]
     cols = [c for c in cols if c in df]
