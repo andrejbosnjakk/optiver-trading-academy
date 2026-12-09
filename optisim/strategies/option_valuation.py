@@ -98,22 +98,23 @@ class OptionValuation:
         if not self.sources[iid]:
             return dict(row, status="missing underlying or same-expiry index future")
         for source in self.sources[iid]:
-            b, a = ctx.best(source, "bid", True), ctx.best(source, "ask", True)
-            if not (b and a and 0 < b[0] <= a[0] and math.isfinite(a[0])):
-                continue
             h = ctx.defs[source]
             if getattr(h, "paused", False) or getattr(h, "expired", False):
                 continue
+            if self.competition:
+                reference_price = ctx.option_reference(source)
+                if reference_price is None or not math.isfinite(reference_price) or reference_price <= 0:
+                    continue
+            else:
+                b, a = ctx.best(source, "bid", True), ctx.best(source, "ask", True)
+                if not (b and a and 0 < b[0] <= a[0] and math.isfinite(a[0])):
+                    continue
+                reference_price = (b[0] + a[0]) / 2
             try:
                 discount = 1.0
                 if _name(h.instrument_type) == "INDEX_FUTURE":
                     carry = self.default_rate if h.interest_rate is None else h.interest_rate
                     discount = math.exp(-carry * ctx.tau(source))
-                reference_price = (b[0] + a[0]) / 2
-                if self.competition:
-                    reference_price = ctx.option_reference(source)
-                    if reference_price is None or not math.isfinite(reference_price) or reference_price <= 0:
-                        continue
                 spot = reference_price * discount
                 row.update(reference=source, spot=spot)
                 g = option_value(spot, d.strike, tau, rate, vol, kind)

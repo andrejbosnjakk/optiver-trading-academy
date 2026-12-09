@@ -44,8 +44,8 @@ def maker_pairs(orders, size, tolerance=100_000_000):
     return pd.concat(paired).sort_values("timestamp_ns").drop_duplicates("timestamp_ns", keep="last")
 
 
-def stock_fair(orders):
-    series = [maker_pairs(orders, size, 100_000_000) for size in (200, 500)]
+def stock_fair(orders, sizes=(200, 500)):
+    series = [maker_pairs(orders, size, 100_000_000) for size in sizes]
     stamps = np.unique(np.concatenate([s.timestamp_ns.to_numpy(dtype=np.int64) for s in series]))
     if len(stamps) == 0:
         return pd.DataFrame(columns=["timestamp_ns", "mid"])
@@ -59,14 +59,17 @@ def stock_fair(orders):
 def book(path, iid):
     """Rebuild BBO from all order events; the release snapshots cover its last ten minutes only."""
     from optisim.book import Book
-    columns = ["timestamp_ns", "order_id", "side", "price", "volume", "action"]
+    columns = ["timestamp_ns", "order_id", "side", "price", "volume", "action", "exchange_started_at"]
     o = pq.read_table(path, columns=columns, filters=[("instrument_id", "=", iid),
                                                     ("order_type", "=", "limit")]).to_pandas()
     o = o.sort_values("timestamp_ns", kind="stable")
     out = []
     b = Book(1)
-    previous = None
-    for ns, oid, side, price, lots, action in o.itertuples(index=False, name=None):
+    previous = session = None
+    for ns, oid, side, price, lots, action, current in o.itertuples(index=False, name=None):
+        if current != session:
+            b = Book(1)
+            session, previous = current, None
         if action == "new":
             b.add(oid, 0, 0 if side == "bid" else 1, round(100 * price), lots)
         else:
@@ -149,7 +152,8 @@ def futures_index(frame, cash_series, weights, expiry):
     offset = last = None
     for i, (stamp, raw) in enumerate(zip(stamps, residual)):
         if math.isfinite(raw):
-            offset = raw if offset is None else offset + (1 - 0.5 ** ((stamp - last) / 30e9)) * (raw - offset)
+            offset = (raw if offset is None or stamp - last > 10e9 else
+                      offset + (1 - 0.5 ** ((stamp - last) / 30e9)) * (raw - offset))
             last = stamp
             smoothed[i] = offset
     frame["mid"] = np.where(np.isfinite(smoothed), basket + smoothed * discounts, future_mid * discounts)
@@ -244,7 +248,11 @@ def main():
             future = next(n for n, f in defs.items() if f.instrument_type.name == "INDEX_FUTURE"
                           and f.index_id == d.index_id and f.expiry == d.expiry)
             if future not in index_ref:
-                index_ref[future] = futures_index(book(orders_file, future), cash, weights, expiry)
+                maker_orders = pq.read_table(orders_file, columns=["timestamp_ns","price","volume","side"],
+                                             filters=[("instrument_id","=",future), ("action","=","new"),
+                                                      ("order_type","=","limit")]).to_pandas().sort_values("timestamp_ns")
+                makers = stock_fair(maker_orders, sizes=(100, 150))
+                index_ref[future] = futures_index(makers, cash, weights, expiry)
             ref, vol = index_ref[future], 1.5
 
         def fair_at(stamps):
