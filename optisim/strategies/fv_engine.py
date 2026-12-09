@@ -1152,6 +1152,14 @@ class Bot625Taker(Module):
     name = "bot625_taker"
     STOCKS = ("MU", "PLTR", "RDDT", "SNDK", "UBER", "TSLA", "NVDA")
     LEVELS = (0.03, 0.05, 0.08)
+    LOG_TAKER, LOG_DETECTIONS = "taker.csv", "detections.csv"
+
+    def _bot_order(self, s, volume):
+        """A new order of one of the bots this taker picks off (the 625-lot bot)."""
+        return volume == 625
+
+    def _fair_now(self, ctx, s):
+        return ctx.fv_bots(s)
 
     def __init__(self, edge=0.05, size=0, skew=0.0005, stocks=None, bandit=True, epoch_s=10.0, half_life=6.0,
                  markout_s=2.0, cooldown_ms=25.0, keep_log=False, arm_after_s=60.0, levels=None,
@@ -1202,13 +1210,13 @@ class Bot625Taker(Module):
     def open_log(self, log_dir):
         import csv
         import os
-        path = os.path.join(log_dir, "taker.csv")
+        path = os.path.join(log_dir, self.LOG_TAKER)
         new = not os.path.exists(path)
         self.csv = csv.writer(open(path, "a", newline="", buffering=1))
         if new:
             self.csv.writerow(["time_ns", "stock", "side", "X", "limit", "size", "filled", "avg_px", "fair",
                                "edge", "quote_age_ms", "markout", "got_zero"])
-        path = os.path.join(log_dir, "detections.csv")
+        path = os.path.join(log_dir, self.LOG_DETECTIONS)
         new = not os.path.exists(path)
         self.det_csv = csv.writer(open(path, "a", newline="", buffering=1))
         if new:
@@ -1267,10 +1275,10 @@ class Bot625Taker(Module):
             if o.order_type != "limit":
                 continue
             if o.action == "new":
-                if o.volume == 625:
+                if self._bot_order(s, o.volume):
                     stamp = getattr(o, "timestamp", None)
                     exch = (stamp - _EPOCH) // _US * 1000 if stamp is not None else None
-                    self.track[o.order_id] = dict(stock=s, side=o.side, price=o.price, rem=625, exch=exch,
+                    self.track[o.order_id] = dict(stock=s, side=o.side, price=o.price, rem=o.volume, exch=exch,
                                                   seen=wall, sent=False)
                     self.recent_new[(s, o.side, round(o.price, 6))] = (exch, wall)
                 continue
@@ -1291,7 +1299,7 @@ class Bot625Taker(Module):
             for k in [k for k, t in self.track.items() if wall - t["seen"] > 10_000_000_000]:
                 del self.track[k]
 
-    def _order_opportunities(self, ctx, fair_of):
+    def _order_opportunities(self, ctx, fair_of, room=None):
         """One IOC per 625 order id: at its price, for its remaining volume (the engine caps it by room)."""
         out = []
         for oid, t in self.track.items():
@@ -1310,7 +1318,7 @@ class Bot625Taker(Module):
             if not ok:
                 continue
             meta = dict(fair=f, x=x, best=p, vol=t["rem"], src="order", age=None, oid=oid, trigger="order")
-            size = min(t["rem"], ctx.taker_room(s, side))
+            size = min(t["rem"], (room or ctx.taker_room)(s, side))
             if not self.armed or size < 1:
                 self._detect(ctx.now, s, side, p, t["rem"], f, x, "order", None,
                              "log_only" if not self.armed else "group")
@@ -1418,7 +1426,7 @@ class Bot625Taker(Module):
         self._next_slow = now + 100_000_000
         while self.pending and now >= self.pending[0]["t"] + self.markout_ns:
             r = self.pending.popleft()
-            f2 = ctx.fv_bots(r["stock"])
+            f2 = self._fair_now(ctx, r["stock"])
             sg = 1 if r["side"] == "bid" else -1
             q = r["filled"]
             avg = r["notional"] / q if q else None
@@ -1438,6 +1446,63 @@ class Bot625Taker(Module):
             recs = self.epoch_recs.pop((s, k), [])
             if self.bandits:
                 self.bandits[s].update(arm, sum(r.get("edge", 0.0) + r.get("markout", 0.0) for r in recs))
+
+
+class FutBotTaker(Bot625Taker):
+    """Pick off the futures maker bots from the per-order feed (comp4: experiments/instruments_comp4/).
+
+    Each ASML future has 100- and 150-lot maker bots; ~1,270 orders/h per future arrive >= 0.10 on our side of
+    fair (fair = the non-625 ASML fair x e^(r tau), FairValue), avg edge 0.29; ~85 lots are swept on arrival and
+    the ~40-50 left are taken by others within 9-35 ms. A "new" limit order of a bot size at >= X from fair
+    (X per instrument from LEVELS by the bandit) -> IOC at its price for its remaining volume, once per order id.
+    No book fallback. No hedge plan: the delta goes into the ASML group (band hedge outside the band; with the
+    engine's group_risk, the 85-unit admission cap). duals / etf: also ASML_DUAL and SAP_DUAL (100/150-lot bots)
+    / OB5X_ETF (500/750-lot bots), off by default. Logs: fut_taker.csv, fut_detections.csv."""
+    name = "fut_bot_taker"
+    LEVELS = (0.10, 0.15, 0.20)
+    LOG_TAKER, LOG_DETECTIONS = "fut_taker.csv", "fut_detections.csv"
+
+    def __init__(self, duals=False, etf=False, edge=0.10, skew=0.0, **kw):
+        super().__init__(edge=edge, skew=skew, arm_after_s=0.0, price_at_level=True, **kw)
+        self.duals, self.etf = duals, etf
+        self.order_feed = True
+        self.sizes = {}
+
+    def setup(self, defs):
+        insts = sorted(n for n, d in defs.items() if _type(d) == "STOCK_FUTURE" and d.base_instrument_id == "ASML")
+        if self.duals:
+            insts += [n for n in ("ASML_DUAL", "SAP_DUAL") if n in defs]
+        self.sizes = {n: (100, 150) for n in insts}
+        if self.etf:
+            for n, d in defs.items():
+                if _type(d) == "INDEX_TRACKING_ETF":
+                    insts.append(n)
+                    self.sizes[n] = (500, 750)
+        self.stocks_arg = insts
+        super().setup(defs)
+        self.inputs = list(self.stocks) + [b for b in ("ASML", "SAP") if b in defs]
+
+    def _bot_order(self, s, volume):
+        return volume in self.sizes.get(s, ())
+
+    def _fair_now(self, ctx, s):
+        return ctx.fv_stock(s)
+
+    def opportunities(self, ctx):
+        events = getattr(ctx, "order_events", None)
+        if events is None:
+            return []
+        wall = time.time_ns()
+        fair_of = {}
+        for s in self.stocks:
+            self._roll_epoch(s, ctx.now)
+            self._on_order_events(s, events(s), wall)
+            f = ctx.fv_stock(s)
+            if f is not None:
+                fair_of[s] = (f, f - self.skew * ctx.gdelta(s) * ctx.w(s))
+        self._prune(wall)
+        # sized by the engine: position limit, the group admission cap (group_risk), not the band
+        return self._order_opportunities(ctx, fair_of, room=lambda s, side: 10**9)
 
 
 class _OptionStrategy(Module):
@@ -1969,7 +2034,8 @@ class OptionTake(_OptionStrategy):
 
 
 MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, StockReversion, SmallMM,
-                               FutMM, IdxMM, OptionMM, OptionTake, Bot625Taker)}
+                               FutMM, IdxMM, OptionMM, OptionTake, Bot625Taker,
+                               FutBotTaker)}
 
 
 def _option_observer(defs, volatility):
@@ -2231,7 +2297,8 @@ class FVEngine:
                  option_quote=None, option_scores=None, option_floor=None, option_cap=200, option_min_score=0.5,
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0,
                  taker_strict=False, fut_requote_ticks=None, taker_pair_cap=None, taker_pair_rank=False,
-                 mid_pass_taker=False, taker_order_feed=False, group_risk=False):
+                 mid_pass_taker=False, taker_order_feed=False, group_risk=False, fut_taker_duals=False,
+                 fut_taker_etf=False):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -2293,6 +2360,8 @@ class FVEngine:
         taker_pair_cap: own-position cap of the 625 taker in the shared-limit pair stocks (MU/UBER, PLTR/SNDK)
         instead of taker_position_cap; the pair value limit (MU_UBER_LIMIT) still applies to the combination.
         taker_pair_rank: among competing 625 takes, those that move their pair value towards 0 go first.
+        fut_taker_duals / fut_taker_etf: the fut_bot_taker module (FutBotTaker) also picks off the ASML_DUAL/SAP_DUAL
+        100/150-lot bots / the OB5X_ETF 500/750-lot bots (default: the ASML futures only).
         taker_order_feed: the 625 taker also detects from the per-order feed (live: --order-feed): a new 625-lot limit
         order X from the bots' fair -> IOC at its price for min(remaining, room), once per order id; the
         aggregated-book detector stays as the fallback and skips levels of an order already taken ('dup').
@@ -2408,6 +2477,11 @@ class FVEngine:
                     if levels is not None:
                         module.LEVELS = tuple(sorted(levels))
                     module.price_at_level = bool(taker_price_at_level)
+        for module in self.modules:
+            if module.name == FutBotTaker.name:
+                module.duals, module.etf = bool(fut_taker_duals), bool(fut_taker_etf)
+        # the per-order feed is read by the 625 taker (taker_order_feed) and the futures-bot taker
+        self._order_feed_on = taker_order_feed or any(m.name == FutBotTaker.name for m in self.modules)
         if taker_order_feed:
             for module in self.modules:
                 if module.name == Bot625Taker.name:
@@ -2521,7 +2595,7 @@ class FVEngine:
                 m.skew = self.skew
         needed = {"ASML"} | {b for m in mm for b in getattr(m, "bases", ()) if b in self.defs} \
             | ({INDEX, *_index_weights(self.defs)} if any(m.name == "idx_mm" for m in mm) else set())
-        taker = [s for m in self.modules if isinstance(m, Bot625Taker) for s in m.stocks]
+        taker = [s for m in self.modules if type(m) is Bot625Taker for s in m.stocks]
         self.fair.setup(self.defs, needed | set(taker), self.index_weights, ages=taker)
         self._mods = {m.name: m for m in self.modules}
         self._option_insts = {n for n, d in self.defs.items() if _type(d) in ("STOCK_OPTION", "INDEX_OPTION")}
@@ -2544,7 +2618,8 @@ class FVEngine:
             self._taker_risk_stocks = tuple(risk_stocks)
             if risk_stocks and self.taker_position_cap is None:
                 raise ValueError("guarded taker limits require taker_position_cap")
-            allowed = {"dual_arb", "stock_futures", "fut_mm", "idx_mm", "option_mm", "option_take", Bot625Taker.name}
+            allowed = {"dual_arb", "stock_futures", "fut_mm", "idx_mm", "option_mm", "option_take", Bot625Taker.name,
+                       FutBotTaker.name}   # futures / duals / ETF only, never the guarded standalone stocks
             if risk_stocks and (any(m.name not in allowed for m in self.modules)
                                 or any(s in self._grp_of for s in risk_stocks)):
                 raise ValueError("guarded taker limits require standalone stocks and the supported modules")
@@ -3079,7 +3154,7 @@ class FVEngine:
         ctx.in_group = lambda iid: iid in self._grp_of
         ctx.taker_room = lambda iid, side: min(self._taker_room(iid, side, gdelta),
                                                self._taker_trial_room(iid, side))
-        ctx.order_events = getattr(exchange, "poll_new_order_events", None) if self.taker_order_feed else None
+        ctx.order_events = getattr(exchange, "poll_new_order_events", None) if self._order_feed_on else None
         ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
         ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         self._ctx = ctx
@@ -3168,7 +3243,7 @@ class FVEngine:
         ctx.fv_bots = self.fair.bots_fair
         ctx.in_group = lambda iid: iid in self._grp_of
         ctx.taker_room = lambda iid, side: min(self._taker_room(iid, side, gdelta), self._taker_trial_room(iid, side))
-        ctx.order_events = getattr(exchange, "poll_new_order_events", None) if self.taker_order_feed else None
+        ctx.order_events = getattr(exchange, "poll_new_order_events", None) if self._order_feed_on else None
         ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
         ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         ctx.fv = lambda iid, c=ctx: self.fair(iid, c, quote=True)
@@ -3645,7 +3720,8 @@ class FVEngine:
             if o.module == "option_take" and self._option_budget(now) < 1:
                 skip(o, "option_budget")
                 continue
-            if o.module == Bot625Taker.name and self._own_cross(exchange, o.instrument, o.side, o.price):
+            if (o.module in (Bot625Taker.name, FutBotTaker.name)
+                    and self._own_cross(exchange, o.instrument, o.side, o.price)):
                 skip(o, "self_trade")
                 continue
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
