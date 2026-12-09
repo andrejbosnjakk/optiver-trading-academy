@@ -57,4 +57,18 @@ g.on_tick(first)
 g._next_check_ns = 0
 g.on_tick(g.exchange)
 assert g.kill_reason is None and not g.stopped and g.peak_pnl == 0.0 and g.strategy.reconnects == 1, g.kill_reason
+# forced disconnect inside the strategy's pass (live22: "someone else logged in"): reconnect and resume, no kill
+class Kicked(Strat):
+    def on_tick(self, ex):
+        super().on_tick(ex)
+        if len(self.seen) == 1:
+            ex._ex.connected = False
+            assert ex._ex.is_connected(), "Cannot call function until connected. Call connect() first"
+first = Fake(); first.connect()
+g = Guard(Kicked(), log_dir=tempfile.mkdtemp(), max_disconnects=5, exchange_factory=lambda: Fake())
+g.on_tick(first)
+assert g.kill_reason is None and not g.stopped, g.kill_reason
+g._next_reconnect_ns = 0
+g.on_tick(first)
+assert g.kill_reason is None and g.exchange.id != first.id and g.strategy.seen[-1] == g.exchange.id, g.strategy.seen
 print("reconnect tests ok")

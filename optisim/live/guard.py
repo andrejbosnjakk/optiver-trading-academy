@@ -950,9 +950,14 @@ class Guard:
             return
         try:
             self.strategy.on_tick(ex)
-        except Exception:
-            traceback.print_exc()
-            self._kill(exchange, "strategy raised: " + traceback.format_exc(limit=1).strip().splitlines()[-1])
+        except Exception as exc:
+            if not exchange.is_connected():
+                # a disconnect (e.g. "someone else logged in", live22) mid-pass: the client's calls assert
+                # "Cannot call function until connected". Reconnect on the next pass and resume, not exit 75.
+                self._event(exchange, "strategy_disconnected", f"{type(exc).__name__}: {exc}; reconnecting")
+            else:
+                traceback.print_exc()
+                self._kill(exchange, "strategy raised: " + traceback.format_exc(limit=1).strip().splitlines()[-1])
         self._check_connection(exchange)   # a disconnect inside the strategy's calls
         # bookkeeping off the reaction path: after the strategy, at most every check_every_ms
         now = _clock(exchange)
