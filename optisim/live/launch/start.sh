@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start a run, detached from the terminal (closing the tab does not stop it).
-#   bash live22/start.sh [minutes=60] [rate=22] [gil_switch_ms=0.2]
-# The final round:  bash live22/start.sh 10
+#   bash live23/start.sh [minutes=60] [rate=22] [gil_switch_ms=0.2]
+# The final round:  bash live23/start.sh 10
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MIN="${1:-60}"; RATE="${2:-22}"; SWITCH="${3:-0.2}"
 PIDF=/home/workspace/.optibook_run.pid
