@@ -13,12 +13,13 @@ while :; do
     --param taker_arm_after_s=0 --param taker_request_reserve=2 --param taker_rank_value=true \
     --param option_budget_per_s=2 --param fast_taker=true \
     --param taker_price_at_level=true \
+    --param taker_strict=true --param fut_requote_ticks=1 --param taker_order_feed=true \
     --param position_limit=95 --param max_actions_per_s="$RATE" \
     --param band=40,70 --param idx_band=40,70 --param bandit=true \
     --param epoch_s=10 --param bandit_hl=6 --param log_dir=logs \
     --max-pos 100 --max-actions-per-s "$RATE" --max-loss 5000 \
     --loss-avg-s 20 --max-disconnects 10 --log-dir logs --duration-s $(( MIN * 60 )) \
-    --end-at "$END" --switch-interval-ms "$SWITCH" $restart &
+    --end-at "$END" --switch-interval-ms "$SWITCH" --order-feed $restart &
   echo $! > py.pid
   wait $!
   status=$?
