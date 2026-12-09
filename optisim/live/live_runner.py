@@ -96,6 +96,9 @@ def build(argv=None):
     ap.add_argument("--watchdog-exit-s", type=float, default=3.5, help="loop stall that exits for a restart")
     ap.add_argument("--order-feed", action="store_true",
                     help="subscribe the info feed to order events too (book_update_type price + order)")
+    ap.add_argument("--fast-path", action="store_true",
+                    help="send 625 / futures-bot IOCs from optibook's network thread on the order event "
+                         "(guard.FastPath; needs --order-feed)")
     ap.add_argument("--switch-interval-ms", type=float, default=None,
                     help="sys.setswitchinterval: how long the trading thread may hold the GIL while optibook's "
                          "network thread waits to deliver a message (Python's default 5 ms)")
@@ -115,6 +118,9 @@ def build(argv=None):
                   loss_avg_s=a.loss_avg_s,
                   max_realised_loss=a.max_realised_loss,
                   end_at_ns=int(a.end_at * 1e9) if a.end_at else None, cancel_on_start=a.cancel_on_start)
+    if a.fast_path and not a.order_feed:
+        ap.error("--fast-path needs --order-feed")
+    guard.fast_path = a.fast_path
     return guard, a
 
 

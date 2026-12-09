@@ -64,7 +64,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 
 
@@ -149,6 +149,148 @@ class EventFeed:
         got = self.evt.wait(timeout)
         self.evt.clear()
         return self.last if got else (None, time.time_ns())
+
+
+FAST_STALE_NS = 500_000_000            # the fast path acts only on a snapshot younger than this
+
+
+class FastPath:
+    """625 / futures-bot pickoff on optibook's network thread (live, --fast-path).
+
+    InfoClient.onOrder is wrapped: right after a "new" limit order is stored, if its volume is a bot size for
+    that instrument and its price is through the engine's published limit (fair -+ X), an IOC goes out at once
+    (a task on the same asyncio loop) for min(volume, room). The engine (its own thread) publishes per pass:
+    {instrument: (bot sizes, buy-at-or-below, sell-at-or-above, room bid, room ask, fair, X, module)} and the
+    send seq its rooms already count; the fast path subtracts its own later sends, and the engine's inserts in
+    between (consume). Rate: SafeExchange.take_slot, shared with the engine. One IOC per bot order id. The
+    engine drains replied IOCs (drain) into its usual bookkeeping and logs."""
+
+    def __init__(self, safe):
+        self.safe = safe
+        self.lock = threading.Lock()
+        self.pub = ({}, 0, 0)            # (snapshot, seq it counts, publish ns); replaced whole, never mutated
+        self.rooms = {}                  # (inst, side) -> lots consumed by engine inserts since the publish
+        self.seq = 0
+        self.recs = deque()              # sent, not yet drained (in send order)
+        self.sent_oids = {}              # bot order id -> ns
+        self.skips = Counter()
+        self.error = None
+        self.loop = self.e = None
+
+    def attach(self, exchange):
+        info, e, w = getattr(exchange, "_i", None), getattr(exchange, "_e", None), getattr(exchange, "_wrapper", None)
+        if info is None or e is None or w is None or not hasattr(type(info), "onOrder"):
+            return False
+        self.e, self.loop = e, w.get_loop()
+        original = type(info).onOrder.__get__(info)
+        history = info._order_history
+
+        def on_order(msg, timestamp):
+            original(msg, timestamp)
+            if self.error is None:
+                try:
+                    self._on_order(history[msg.instrumentId][-1])
+                except Exception as exc:      # never break the client's read loop
+                    self.error = repr(exc)
+        info.onOrder = on_order
+        return True
+
+    def publish(self, snap, seq):
+        with self.lock:
+            self.pub = (snap, seq, time.time_ns())
+            self.rooms = {}
+
+    def consume(self, inst, side, volume):
+        """An engine insert after the publish: it uses the same room."""
+        if inst in self.pub[0]:
+            with self.lock:
+                self.rooms[inst, side] = self.rooms.get((inst, side), 0) + volume
+
+    def inflight_upto(self):
+        """(current seq, {(inst, side): lots of sent IOCs not yet drained})."""
+        with self.lock:
+            out = defaultdict(int)
+            for r in self.recs:
+                out[r["inst"], r["side"]] += r["size"]
+            return self.seq, out
+
+    def _on_order(self, o):
+        if o.action != "new" or o.order_type != "limit":
+            return
+        snap, pub_seq, pub_ns = self.pub
+        row = snap.get(o.instrument_id)
+        if row is None or o.volume not in row[0]:
+            return
+        sizes, buy_max, sell_min, room_bid, room_ask, fair, x, module = row
+        if o.side == "ask" and o.price <= buy_max + 1e-9:
+            side, room = "bid", room_bid
+        elif o.side == "bid" and o.price >= sell_min - 1e-9:
+            side, room = "ask", room_ask
+        else:
+            return
+        seen = time.time_ns()
+        if o.order_id in self.sent_oids:
+            return
+        if seen - pub_ns > FAST_STALE_NS:
+            self.skips["stale"] += 1
+            return
+        with self.lock:
+            room -= self.rooms.get((o.instrument_id, side), 0)
+            room -= sum(r["size"] for r in self.recs
+                        if r["seq"] > pub_seq and r["inst"] == o.instrument_id and r["side"] == side)
+            size = min(o.volume, int(room))
+            if size < 1:
+                self.skips["room"] += 1
+                return
+            if not self.safe._ex.is_connected():
+                self.skips["disconnected"] += 1
+                return
+            if not self.safe.take_slot(seen):
+                self.skips["rate"] += 1
+                return
+            self.seq += 1
+            stamp = getattr(o, "timestamp", None)
+            rec = dict(seq=self.seq, inst=o.instrument_id, side=side, size=size, price=o.price, bot_oid=o.order_id,
+                       bot_vol=o.volume, fair=fair, x=x, module=module, seen=seen, send=None, reply=None, ok=None,
+                       oid=None, err=None,
+                       exch=None if stamp is None else int(stamp.timestamp() * 1e6) * 1000)
+            self.recs.append(rec)
+            self.sent_oids[o.order_id] = seen
+        rec["send"] = time.time_ns()
+        task = self.loop.create_task(self.e.insert_order(instrument_id=o.instrument_id, price=o.price, volume=size,
+                                                         side=side, order_type="ioc"))
+        task.add_done_callback(lambda t, rec=rec: self._done(rec, t))
+
+    @staticmethod
+    def _done(rec, task):
+        try:
+            r = task.result()
+            rec["ok"], rec["oid"], rec["err"] = bool(r.success), r.order_id, r.error_reason
+        except BaseException as exc:
+            rec["ok"], rec["err"] = False, f"failed: {type(exc).__name__}: {exc}"
+        rec["reply"] = time.time_ns()
+
+    def drain(self):
+        """Engine thread: the replied IOCs, in send order (later ones wait for theirs), logged in actions.csv."""
+        out = []
+        with self.lock:
+            while self.recs and self.recs[0]["reply"] is not None:
+                out.append(self.recs.popleft())
+            if self.recs and time.time_ns() - self.recs[0]["seen"] > 5_000_000_000:   # never replied (reconnect)
+                r = self.recs.popleft()
+                r["ok"], r["err"], r["reply"] = False, "failed: no reply", time.time_ns()
+                out.append(r)
+            if len(self.sent_oids) > 5000:
+                cut = time.time_ns() - 30_000_000_000
+                for k in [k for k, v in self.sent_oids.items() if v <= cut]:   # in place: the engine holds it
+                    del self.sent_oids[k]
+        g = self.safe._g
+        for r in out:
+            g._rate_count(r["send"], r["inst"])
+            g._log_action(r["send"], "insert", r["inst"], r["oid"], r["side"], r["price"], r["size"], "ioc",
+                          bool(r["ok"]), None if r["ok"] else r["err"], (r["reply"] - r["send"]) / 1e6,
+                          (r["exch"], r["seen"]))
+        return out
 
 
 class _Pending:
@@ -325,6 +467,8 @@ class SafeExchange:
         self._ex = exchange
         self._g = guard
         self._sent = deque()
+        self._rate_lock = threading.RLock()   # the fast path (network thread) sends too: check + append atomically
+        self.fast = None             # FastPath (live, --fast-path): 625 / futures-bot IOCs from the network thread
         self._inflight = {}          # order id -> (inst, side, price, ns): inserted, not yet in get_outstanding_orders
         self._cursor = {}            # (feed, instrument) -> last object returned by our own poll
 
@@ -420,31 +564,44 @@ class SafeExchange:
             err = check()
         sent_ns = _clock(self._ex)
         trig = self._g.trigger
+        if err is None and not self.take_slot(sent_ns):
+            err = "refused: local rate limit"
         if err is not None:
             action, inst, oid, side, price, volume, otype = meta
             self._g._log_action(sent_ns, action, inst, oid, side, price, volume, otype, False, err, 0.0, trig)
             return _Pending(Refused(err))
-        self._sent.append(sent_ns)
         self._g._rate_count(sent_ns, meta[1])
+        if self.fast is not None and meta[0] == "insert":
+            self.fast.consume(meta[1], meta[3], meta[5])
         p = _Pending()
         p.meta = (sent_ns, time.perf_counter(), trig, meta)
         p.fut = asyncio.run_coroutine_threadsafe(coro_fn(self._ex._e), self._ex._wrapper.get_loop())
         return p
 
     # ---- checks ----
+    def take_slot(self, sent_ns):
+        """Atomically: a request slot is free (rolling second and burst) -> count it. Both threads use this."""
+        with self._rate_lock:
+            if self.rate_available() <= 0:
+                return False
+            self._sent.append(sent_ns)
+            return True
+
     def rolling_rate_available(self, limit=None):
-        now = _clock(self._ex)
-        while self._sent and self._sent[0] <= now - 1_000_000_000:
-            self._sent.popleft()
-        cap = self._g.max_actions_per_s
-        return (cap if limit is None else limit) - len(self._sent)
+        with self._rate_lock:
+            now = _clock(self._ex)
+            while self._sent and self._sent[0] <= now - 1_000_000_000:
+                self._sent.popleft()
+            cap = self._g.max_actions_per_s
+            return (cap if limit is None else limit) - len(self._sent)
 
     def rate_available(self):
-        rolling = self.rolling_rate_available()
-        now = _clock(self._ex)
-        cap = self._g.max_actions_per_s
-        burst = sum(1 for t in self._sent if t > now - BURST_MS * 1_000_000)
-        return min(rolling, burst_cap(cap) - burst)
+        with self._rate_lock:
+            rolling = self.rolling_rate_available()
+            now = _clock(self._ex)
+            cap = self._g.max_actions_per_s
+            burst = sum(1 for t in self._sent if t > now - BURST_MS * 1_000_000)
+            return min(rolling, burst_cap(cap) - burst)
 
     @property
     def hedged_breach_count(self):
@@ -489,8 +646,9 @@ class SafeExchange:
     def count_requests(self, n):
         """Requests sent outside the order API (connect: login + subscriptions)."""
         now = _clock(self._ex)
-        for _ in range(n):
-            self._sent.append(now)
+        with self._rate_lock:
+            for _ in range(n):
+                self._sent.append(now)
         self._g._rate_count(now, "connect", n)
 
     def _price_error(self, instrument_id, price):
@@ -547,9 +705,12 @@ class SafeExchange:
             err = check()
         t0 = time.perf_counter()
         sent_ns = _clock(self._ex)
+        if err is None and not self.take_slot(sent_ns):
+            err = "refused: local rate limit"
         if err is None:
-            self._sent.append(sent_ns)
             self._g._rate_count(sent_ns, instrument_id)
+            if self.fast is not None and action == "insert":
+                self.fast.consume(instrument_id, side, volume)
             try:
                 r = self._call(call, coro)
             except Exception as e:   # the client asserts when disconnected; remote errors raise
@@ -671,6 +832,7 @@ class Guard:
         self.exchange_factory = exchange_factory
         self.trigger = (None, None)     # (exchange ts, local receive ns) of the message that woke this tick
         self.feed = None                # EventFeed, set by the runner; re-attached on reconnect
+        self.fast_path = False          # FastPath on the live client (runner --fast-path)
         self.check_every_ns = int(check_every_ms * 1e6)
         self._next_check_ns = 0
         self.exchange = None            # the client in use (replaced on reconnect)
@@ -778,7 +940,8 @@ class Guard:
         if safe is None:
             return "rate n/a"
         now = time.time_ns() if safe._live() else _clock(safe._ex)
-        sent = list(safe._sent)
+        with safe._rate_lock:
+            sent = list(safe._sent)
         return (f"sent last 1s {sum(1 for t in sent if t > now - 1_000_000_000)}, "
                 f"last 250ms {sum(1 for t in sent if t > now - BURST_MS * 1_000_000)}")
 
@@ -911,6 +1074,13 @@ class Guard:
             return
         if self.safe is None:
             self.safe = SafeExchange(exchange, self)
+            if self.fast_path:
+                fast = FastPath(self.safe)
+                if fast.attach(exchange):
+                    self.safe.fast = fast
+                    self._event(exchange, "fast_path", "625 / futures-bot IOCs from the network thread")
+                else:
+                    self._event(exchange, "fast_path", "not attached (no optibook info client)")
             self._start_ns = _clock(exchange)
             self._event(exchange, "start", type(self.strategy).__name__)
             self._rebase_book(exchange)
@@ -1038,6 +1208,8 @@ class Guard:
             self.strategy.on_reconnect(new)
         if self.feed is not None:
             self.feed.attach(new)
+        if self.safe.fast is not None and not self.safe.fast.attach(new):
+            self.safe.fast = None
         self._reconnect_wait_s = 1.0
         self._was_connected = True
         self._replacing = False

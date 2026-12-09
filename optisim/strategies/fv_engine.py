@@ -1169,6 +1169,7 @@ class Bot625Taker(Module):
     STOCKS = ("MU", "PLTR", "RDDT", "SNDK", "UBER", "TSLA", "NVDA")
     LEVELS = (0.03, 0.05, 0.08)
     LOG_TAKER, LOG_DETECTIONS = "taker.csv", "detections.csv"
+    fast_sent = {}                   # bot order ids the network-thread fast path sent for (guard.FastPath.sent_oids)
     fill_rate = 0.9                  # EWMA share of IOCs that fill (replay/live: ~0.9 for the 625 taker)
 
     def _bot_order(self, s, volume):
@@ -1320,7 +1321,7 @@ class Bot625Taker(Module):
         """One IOC per 625 order id: at its price, for its remaining volume (the engine caps it by room)."""
         out = []
         for oid, t in self.track.items():
-            if t["sent"] or t["rem"] < 1:
+            if t["sent"] or t["rem"] < 1 or oid in self.fast_sent:   # fast_sent: the fast path took it
                 continue
             s, p = t["stock"], t["price"]
             fs = fair_of.get(s)
@@ -2492,6 +2493,7 @@ class FVEngine:
         self.select_tiers, self.requote_delete_all = bool(select_tiers), bool(requote_delete_all)
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         self._index_deltas = {}
+        self._fast, self._fast_fills = None, {}   # live --fast-path: guard.FastPath, fills of its undrained IOCs
         if taker_arm_after_s is not None and (not math.isfinite(taker_arm_after_s) or taker_arm_after_s < 0):
             raise ValueError("taker_arm_after_s must be finite and nonnegative")
         if self.taker_stocks is not None:
@@ -2883,37 +2885,45 @@ class FVEngine:
                     if self.fill_log is not None:
                         self.fill_log.append((now, n, "hedge", q, tr.price, f))
                 elif tr.order_id in self._take_plans:
-                    if tr.order_id in self._quote_left:
-                        self._quote_left[tr.order_id] -= tr.volume
-                        if self._quote_left[tr.order_id] <= 0:
-                            self._quote_left.pop(tr.order_id)
-                            self._quote_px.pop(tr.order_id, None)
-                    module, plans, group = self._take_plans[tr.order_id]
-                    options = self._option_strategies.get(module)
-                    self.stats[module]["fills"] += 1
-                    self.stats[module]["lots"] += abs(q)
-                    if options:
-                        mark = options.valuation.rows.get(n)
-                        f = mark["fair"] if mark else None
-                    if f is not None:   # edge captured vs fair, per lot (sell above / buy below fair)
-                        self.stats[module]["edge_lots"] += (f - tr.price) * q
-                        if module in MM_MODULES:
-                            self._qv_edge[n] += (f - tr.price) * q
-                        if self.ctl is not None and module in MM_MODULES:
-                            self.ctl.on_quote_fill(now, n, q, tr.price, f, self._w(n, now))
-                    if self.fill_log is not None:
-                        self.fill_log.append((now, n, module, q, tr.price, f))
-                    cb = getattr(self._mods.get(module), "on_fill", None)
-                    if cb is not None:
-                        cb(tr.order_id, q, tr.price, now)
-                    if options:
-                        options.record_fill(n, q, plans)
-                        if self.final_options and options is self.option_mm:
-                            options.count_fill(tr.order_id, q, tr.price, f)
-                    elif module == "stock_reversion":
-                        self.stock_reversion.record_fill(n, q, tr.price)
-                    elif plans:
-                        self._assign_hedge(q, plans, group, module)
+                    self._take_fill(n, tr, q, f, now)
+                elif self._fast is not None:   # maybe a fast-path IOC whose reply the engine has not drained yet
+                    self._fast_fills.setdefault(tr.order_id, []).append((n, tr, q))
+                    if len(self._fast_fills) > 500:
+                        self._fast_fills.pop(next(iter(self._fast_fills)))
+
+    def _take_fill(self, n, tr, q, f, now):
+        """A fill of one of our take / quote orders (in _take_plans)."""
+        if tr.order_id in self._quote_left:
+            self._quote_left[tr.order_id] -= tr.volume
+            if self._quote_left[tr.order_id] <= 0:
+                self._quote_left.pop(tr.order_id)
+                self._quote_px.pop(tr.order_id, None)
+        module, plans, group = self._take_plans[tr.order_id]
+        options = self._option_strategies.get(module)
+        self.stats[module]["fills"] += 1
+        self.stats[module]["lots"] += abs(q)
+        if options:
+            mark = options.valuation.rows.get(n)
+            f = mark["fair"] if mark else None
+        if f is not None:   # edge captured vs fair, per lot (sell above / buy below fair)
+            self.stats[module]["edge_lots"] += (f - tr.price) * q
+            if module in MM_MODULES:
+                self._qv_edge[n] += (f - tr.price) * q
+            if self.ctl is not None and module in MM_MODULES:
+                self.ctl.on_quote_fill(now, n, q, tr.price, f, self._w(n, now))
+        if self.fill_log is not None:
+            self.fill_log.append((now, n, module, q, tr.price, f))
+        cb = getattr(self._mods.get(module), "on_fill", None)
+        if cb is not None:
+            cb(tr.order_id, q, tr.price, now)
+        if options:
+            options.record_fill(n, q, plans)
+            if self.final_options and options is self.option_mm:
+                options.count_fill(tr.order_id, q, tr.price, f)
+        elif module == "stock_reversion":
+            self.stock_reversion.record_fill(n, q, tr.price)
+        elif plans:
+            self._assign_hedge(q, plans, group, module)
 
     def _assign_hedge(self, q, plans, group=False, module=None):
         """Owe -q*ratio on the first plan whose legs all have capacity; else on the first plan.
@@ -3139,6 +3149,13 @@ class FVEngine:
             self._pass_wall, self._lat_path = time.time_ns(), "fast"
         if self.defs is None:
             self._setup(exchange)
+            self._fast = getattr(exchange, "fast", None)
+            if self._fast is not None:
+                for m in self.modules:
+                    if isinstance(m, Bot625Taker):
+                        m.fast_sent = self._fast.sent_oids
+        if self._fast is not None:
+            self._fast_drain(exchange)
         now = now_ns(exchange)
         if self.taker_position_cap is not None and Bot625Taker.name in self._mods:
             self._update_taker_recovery(now)
@@ -3202,6 +3219,12 @@ class FVEngine:
                 if m is not self.option_mm and not (fast and m.name == Bot625Taker.name):
                     opps += m.opportunities(ctx)
                     self._lap("detect_" + m.name)
+        elif fast and self.mid_pass_taker:     # pending 625 events are checked between modules too
+            opps = []
+            for m in self.modules:
+                if m is not self.option_mm and m.name != Bot625Taker.name:
+                    opps += m.opportunities(ctx)
+                    self._mid_pass_takes(exchange)
         else:
             opps = [o for m in self.modules if m is not self.option_mm and not (fast and m.name == Bot625Taker.name)
                     for o in m.opportunities(ctx)]
@@ -3247,10 +3270,96 @@ class FVEngine:
         self._maintain_quotes(exchange, quote_ctx, quotes)
         if self._timing is not None:
             self._lap("quotes")
+        if self._fast is not None:
+            self._fast_publish(ctx)
         self._slow(now, ctx)
         if self._timing is not None:
             self._lap("slow")
             self._timing["@pass_total"].append(time.perf_counter_ns() - self._pass_t0)
+
+    # ---- the network-thread fast path (guard.FastPath, live --fast-path) ----
+    def _fast_room(self, ctx, module, s, side, risk):
+        """Lots one IOC may take now: the same caps as _takes (position limit with working orders, taker
+        room: band / per_underlying / pair / recovery, hedged exposure, option-aware group risk)."""
+        r = self._capacity(s, side)
+        if module.name == Bot625Taker.name:
+            r = min(r, ctx.taker_room(s, side))
+        r = int(max(0, r))
+        if r and (s == "OB5X_ETF" or _type(self.defs[s]) == "STOCK"):
+            r = self._exposure().room(s, side, r)
+        if r and risk is not None and s in risk.weights:
+            r = risk.room(s, side, r)
+        return max(0, int(r))
+
+    def _fast_publish(self, ctx):
+        """Fair limits and room per instrument for the fast path; its own IOCs still undrained (seq <= the
+        published seq) are subtracted here, later ones by the fast path."""
+        fast = self._fast
+        seq, inflight = fast.inflight_upto()
+        risk = self._final_risk(ctx) if self.final_options else None
+        snap = {}
+        for name, fair_of in ((Bot625Taker.name, ctx.fv_bots), (FutBotTaker.name, ctx.fv_stock)):
+            m = self._mods.get(name)
+            if m is None or not m.armed or (name == Bot625Taker.name and not m.order_feed):
+                continue
+            for s in m.stocks:
+                f = fair_of(s)
+                if f is None:
+                    continue
+                d = ((ctx.gdelta(s) if ctx.in_group(s) else ctx.pos.get(s, 0)) if name == Bot625Taker.name
+                     else ctx.gdelta(s) * ctx.w(s))
+                fs, x, tick = f - m.skew * d, m.x[s], ctx.tick(s)
+                rooms = [self._fast_room(ctx, m, s, side, risk) - inflight.get((s, side), 0) for side in ("bid", "ask")]
+                sizes = (625,) if name == Bot625Taker.name else m.sizes[s]
+                snap[s] = (sizes, round_to_tick(fs - x, tick, False), round_to_tick(fs + x, tick, True),
+                           rooms[0], rooms[1], f, x, name)
+        fast.publish(snap, seq)
+
+    def _fast_drain(self, exchange):
+        """Register the fast path's replied IOCs like our own: taker record, fills, IOC reservation, logs."""
+        recs = self._fast.drain()
+        if not recs:
+            return
+        now = now_ns(exchange)
+        for r in recs:
+            name, inst, side, size, px = r["module"], r["inst"], r["side"], r["size"], r["price"]
+            m = self._mods.get(name)
+            if m is None:
+                continue
+            self._sent.append(r["send"])
+            o = Opp(name, inst, side, px, size, (r["fair"] - px) if side == "bid" else (px - r["fair"]), [], "take")
+            o.meta = dict(fair=r["fair"], x=r["x"], best=px, vol=r["bot_vol"], src="fast", age=None, oid=r["bot_oid"],
+                          trigger="fast")
+            t = m.track.get(r["bot_oid"])
+            if t is not None:
+                t["sent"] = True
+            if r["ok"]:
+                oid = r["oid"]
+                self._take_plans[oid] = (name, [], False)
+                m.on_sent(oid, o, size, now)
+                self.stats[name]["takes"] += 1
+                self.stats[name]["fast_takes"] += 1
+                self.stats[name]["edge_sum"] += o.edge
+                if name == Bot625Taker.name:
+                    self._taker_sent.append(now)
+                    if self.taker_position_cap is not None:
+                        self._taker_ioc_until[inst] = now + self.hedge_wait_ns
+                    if inst in self._taker_risk_stocks:
+                        self._taker_risk_snapshot = None
+                        self._taker_pending.reserve(inst, side, size, oid, now + self.hedge_wait_ns,
+                                                    replied_ns=r["reply"], sent_ns=r["send"])
+                for n, tr, q in self._fast_fills.pop(oid, ()):
+                    self._take_fill(n, tr, q, self.fair(n, self._ctx) if self._ctx is not None else None, now)
+            else:
+                m.on_skip(o, f"refused: {r['err']}"[:80], now)
+            if self._lat_csv is not None:
+                try:
+                    exch = r["exch"]
+                    self._lat_csv.writerow([r["send"], inst, side, size, None, None, exch, r["seen"], None, r["seen"],
+                                            r["reply"], None, "net", int(bool(r["ok"])), "fast", exch, r["seen"], None])
+                except Exception as exc:      # live-only instrumentation must never stop trading
+                    self._lat_csv = None
+                    print(f"[fv_engine] ioc_latency.csv off: {exc!r}", file=sys.stderr, flush=True)
 
     def _fast_takes(self, exchange, now):
         """The reaction path: 625 detection on the taker stocks' books only, then the usual sizing and risk
@@ -3770,6 +3879,8 @@ class FVEngine:
                 skip(o, "self_trade")
                 continue
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
+            if self._fast is not None and o.module in (Bot625Taker.name, FutBotTaker.name):
+                size -= self._fast.inflight_upto()[1].get((o.instrument, o.side), 0)   # fast IOCs not yet drained
             if o.module == Bot625Taker.name:
                 size = min(size, self._taker_trial_room(o.instrument, o.side))
             if o.instrument == "OB5X_ETF" or _type(self.defs[o.instrument]) == "STOCK":
