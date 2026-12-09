@@ -1516,6 +1516,66 @@ def _delta_changes(exposure, targets, band):
             yield ref, target - previous
 
 
+class _OptionGroupRisk:
+    """Worst-case group delta and gross option inventory if working orders fill independently."""
+
+    def __init__(self, weights, positions, orders, owed, cap):
+        self.weights = weights
+        self.positions = positions
+        self.cap = cap
+        self.working = defaultdict(int, orders)
+        self.bounds = defaultdict(lambda: [0.0, 0.0])
+        self.unknown = set()
+        self.gross = defaultdict(int)
+        for inst, (group, weight, option) in weights.items():
+            pos = positions.get(inst, 0)
+            bid, ask = self.working[inst, "bid"], self.working[inst, "ask"]
+            if option:
+                self.gross[group] += max(abs(pos + bid), abs(pos - ask))
+            if weight is None:
+                if pos or bid or ask:
+                    self.unknown.add(group)
+                continue
+            low, high = self.bounds[group]
+            debt = owed.get(inst, 0.0) if not option else 0.0
+            self.bounds[group] = [low + pos * weight + min(0, bid * weight) + min(0, -ask * weight)
+                                 + min(0, debt * weight),
+                                  high + pos * weight + max(0, bid * weight) + max(0, -ask * weight)
+                                  + max(0, debt * weight)]
+
+    def room(self, inst, side, size, existing=0):
+        group, weight, option = self.weights[inst]
+        if weight is None or group in self.unknown:
+            return 0
+        sign = 1 if side == "bid" else -1
+        direction = sign * weight
+        if direction:
+            low, high = self.bounds[group]
+            used = (high if direction > 0 else -low) - existing * abs(weight)
+            # Leave five delta units for fair movement and asynchronous position updates.
+            size = min(size, math.floor((85 - used + 1e-9) / abs(weight)))
+        if option:
+            pos = self.positions.get(inst, 0)
+            bid, ask = self.working[inst, "bid"], self.working[inst, "ask"]
+            worst = max(abs(pos + bid), abs(pos - ask))
+            room = self.cap - (self.gross[group] - worst)
+            size = min(size, room - sign * pos - self.working[inst, side] + existing)
+        return max(0, size)
+
+    def reserve(self, inst, side, lots):
+        group, weight, option = self.weights[inst]
+        sign = 1 if side == "bid" else -1
+        if option:
+            p = self.positions.get(inst, 0)
+            before = max(abs(p + self.working[inst, "bid"]), abs(p - self.working[inst, "ask"]))
+        self.working[inst, side] += lots
+        if option:
+            after = max(abs(p + self.working[inst, "bid"]), abs(p - self.working[inst, "ask"]))
+            self.gross[group] += after - before
+        if weight:
+            self.bounds[group][int(sign * weight > 0)] += sign * weight * lots
+
+
 class OptionMM(_OptionStrategy):
     """Two-sided option quotes managed by the common allocator."""
     name = "option_mm"
@@ -1538,6 +1598,7 @@ class OptionMM(_OptionStrategy):
             self.sweep_window = round(start * 1e6), round(end * 1e6)
             if self.sweep_window[0] >= self.sweep_window[1]:
                 raise ValueError("sweep window is below clock resolution")
+        self.final = False
         self.sweep_signals = 0
         self.sweep_quote_passes = 0
         self.reset_sweeps()
@@ -1559,6 +1620,149 @@ class OptionMM(_OptionStrategy):
             for chain in chains.values():
                 names = [iid for _, _, iid in sorted(chain)]
                 self.sweep_next.update(zip(names, names[1:]))
+
+    FINAL_FLOORS = (0.10, 0.15, 0.20)
+
+    def configure_final(self, scores, floor, cap, minimum):
+        import json
+        with open(scores, encoding="utf-8-sig") as file:
+            priors = json.load(file)
+        if not isinstance(priors, dict) or not priors:
+            raise ValueError("option_scores must map instrument identifiers to three quote scores")
+        if any(not isinstance(arms, list) or len(arms) != 3 or not all(
+                type(score) in (float, int) and math.isfinite(score) for score in arms)
+               for arms in priors.values()):
+            raise ValueError("option_scores requires three finite scores per instrument")
+        if floor is not None and floor not in self.FINAL_FLOORS:
+            raise ValueError("option_floor must be 0.10, 0.15 or 0.20")
+        if type(cap) is not int or cap < 1 or not math.isfinite(minimum) or minimum < 0:
+            raise ValueError("invalid option_cap or option_min_score")
+        if self.underlying or self.sweep_window is not None:
+            raise ValueError("final option quoting selects contracts from the score file")
+        self.final = True
+        self.size = 50
+        self.cap, self.minimum_score = cap, minimum
+        self.fixed_arm = self.FINAL_FLOORS.index(floor) if floor is not None else None
+        self.scores = {iid: list(arms) for iid, arms in priors.items()}
+        self.arms = {}
+        self.bandits = {}
+        for iid, scores in self.scores.items():
+            start = max(range(3), key=scores.__getitem__) if self.fixed_arm is None else self.fixed_arm
+            self.arms[iid] = start
+            bandit = FloorBandit(self.FINAL_FLOORS, start=start, half_life=6, seed=sum(map(ord, iid)))
+            for arm, prior in enumerate(scores):
+                bandit.n[arm], bandit.s[arm], bandit.ss[arm] = 4, 4 * prior, 4 * prior**2
+            self.bandits[iid] = bandit
+        self._quote_anchor = {}
+        self._quote_fills = {}
+        self._arm_requests = defaultdict(int)
+        self._arm_edge = defaultdict(float)
+        self._next_epoch = None
+        self.cap_checks = 0
+        self.cap_bound = 0
+        self.risk_bound = 0
+        self.futures_offset = {}
+        self.future_bots = None
+        self.future_books = {}
+
+    def reference(self, ctx, iid, fair):
+        if _type(ctx.defs[iid]) == "STOCK":
+            return fair.bots_fair(iid)
+        if fair.maker_mid(iid) is not None:
+            return fair(iid, ctx, quote=True)
+        # The price-only live feed has no recognized maker order IDs for futures.
+        # Estimate the same slow offset with their two-sided external book.
+        if self.future_bots is None:
+            self.future_bots = BookBots({name: (100, 150) for name, d in ctx.defs.items()
+                                         if _type(d) == "INDEX_FUTURE"})
+        book = ctx.books.get(iid)
+        if book is not self.future_books.get(iid):
+            self.future_books[iid] = book
+            self.future_bots.update(iid, book, (), ctx.now)
+        mid, base = self.future_bots.fair(iid), fair(iid, ctx)
+        if mid is None or base is None or fair.offset_hl is None:
+            return mid
+        previous, stamp = self.futures_offset.get(iid, (mid - base, ctx.now))
+        alpha = (1 - 0.5 ** ((ctx.now - stamp) / 1e9 / fair.offset_hl)
+                 if fair.offset_hl > 0 else 1.0)
+        offset = previous + alpha * (mid - base - previous)
+        self.futures_offset[iid] = offset, ctx.now
+        return base + offset
+
+    def request_score(self, iid):
+        return self.scores[iid][self.arms[iid]] if iid in self.scores else 0.0
+
+    def count_requests(self, iid, count):
+        if iid in self.arms and count:
+            self._arm_requests[iid, self.arms[iid]] += count
+
+    def quote_live(self, oid, opportunity):
+        key = opportunity.instrument, opportunity.side
+        self._quote_anchor[key] = (oid, opportunity.option_fair)
+        self._quote_fills[oid] = (opportunity.instrument, self.arms[opportunity.instrument],
+                                  opportunity.option_fair)
+
+    def count_fill(self, oid, quantity, price, mark):
+        if oid in self._quote_fills:
+            iid, arm, placed_fair = self._quote_fills[oid]
+            self._arm_edge[iid, arm] += ((placed_fair if mark is None else mark) - price) * quantity
+
+    def _roll_final_epoch(self, now):
+        if self._next_epoch is None:
+            self._next_epoch = now + 30_000_000_000
+        if now < self._next_epoch:
+            return
+        self._next_epoch = now + 30_000_000_000
+        for (iid, arm), requests in self._arm_requests.items():
+            reward = self._arm_edge.pop((iid, arm), 0.0) / requests
+            old = self.scores[iid][arm]
+            self.scores[iid][arm] = old + (1 - 0.5 ** (requests / 20)) * (reward - old)
+            self.bandits[iid].update(arm, reward)
+        self._arm_requests.clear()
+        if self.fixed_arm is None:
+            for iid, policy in self.bandits.items():
+                viable = [i for i, score in enumerate(self.scores[iid]) if score > self.minimum_score]
+                if viable:
+                    arm = policy.choose()
+                    self.arms[iid] = arm if arm in viable else max(viable, key=self.scores[iid].__getitem__)
+
+    def _final_opportunities(self, ctx):
+        self._roll_final_epoch(ctx.now)
+        out = []
+        for iid, row in self.valuation.snapshot(ctx).items():
+            score = self.request_score(iid)
+            ref, fair = row["reference"], row["fair"]
+            if score <= self.minimum_score or fair is None or row["tau"] <= 0 or ctx.defs[iid].paused:
+                continue
+            if not self._fresh(ctx, ref):
+                continue
+            floor, tick = self.FINAL_FLOORS[self.arms[iid]], ctx.tick(iid)
+            pos = ctx.pos.get(iid, 0)
+            bounds = getattr(ctx.defs[iid], "price_limit", None)
+            for side, sign, opposite in (("bid", 1, "ask"), ("ask", -1, "bid")):
+                competitor = ctx.best(iid, side, True)
+                contra = ctx.best(iid, opposite)
+                limit = sign * fair - floor
+                if competitor:
+                    limit = min(limit, sign * competitor[0] + tick)
+                if contra:
+                    limit = min(limit, sign * contra[0] - tick)
+                price = round_to_tick(sign * limit, tick, sign < 0)
+                anchor = self._quote_anchor.get((iid, side))
+                old = ctx.orders.get(iid, {}).get(anchor[0]) if anchor else None
+                if (old and sign * (fair - old.price) >= floor - 1e-9
+                        and (not contra or sign * (contra[0] - old.price) > 1e-9)
+                        and (bounds is None or bounds.min <= old.price <= bounds.max)
+                        and abs(anchor[1] - fair) < tick / 2 - 1e-9
+                        and (not competitor or sign * (competitor[0] - old.price) <= 1e-9)):
+                    price = old.price
+                if price <= 0 or bounds is not None and not bounds.min <= price <= bounds.max:
+                    continue
+                size = min(-sign * pos, self.size) if sign * pos < 0 else self.size
+                o = Opp(self.name, iid, side, price, size, sign * (fair - price), kind="quote")
+                o.option_score, o.option_fair = score, fair
+                out.append(o)
+        return out
 
     def reset_sweeps(self):
         self._sweep_times = {}
@@ -1591,6 +1795,8 @@ class OptionMM(_OptionStrategy):
         return self.sweep_window is None or iid == self._sweep_target(now)
 
     def opportunities(self, ctx):
+        if self.final:
+            return self._final_opportunities(ctx)
         if self.sweep_window is not None:
             self._poll_sweeps(ctx.ex, ctx.now)
             selected = self._sweep_target(ctx.now)
@@ -2022,9 +2228,10 @@ class FVEngine:
                  mu_uber_shared_cap=False, allow_live_sap_taker=False, taker_sndk_cap=None,
                  pltr_sndk_shared_cap=False, option_budget_per_s=None, timing=False, fast_taker=False,
                  taker_levels=None, taker_price_at_level=False,
+                 option_quote=None, option_scores=None, option_floor=None, option_cap=200, option_min_score=0.5,
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0,
                  taker_strict=False, fut_requote_ticks=None, taker_pair_cap=None, taker_pair_rank=False,
-                 mid_pass_taker=False, taker_order_feed=False):
+                 mid_pass_taker=False, taker_order_feed=False, group_risk=False):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -2132,6 +2339,35 @@ class FVEngine:
             modules = {k: DEFAULT_MODULES.get(k, {}) for k in modules.split(",") if k}
         if isinstance(modules, dict):
             modules = [MODULES[k](**(v or {})) for k, v in modules.items()]
+        if option_quote is not None and type(option_quote) is not bool:
+            raise ValueError("option_quote must be true or false")
+        if type(group_risk) is not bool:
+            raise ValueError("group_risk must be true or false")
+        # group_risk: the final option quoter's group risk controls (working orders + hedge debt in the worst-case
+        # ASML/OB5X delta, 85 admission cap, buffer to 90) without its quotes unless option_quote=true
+        risk_only = group_risk and option_quote is not True
+        if risk_only:
+            option_quote = True
+        self.final_options = option_quote is True
+        if option_quote is False:
+            modules = [m for m in modules if not isinstance(m, OptionMM)]
+        elif self.final_options:
+            maker = next((m for m in modules if isinstance(m, OptionMM)), None)
+            if maker is None:
+                maker = OptionMM()
+                modules = [*modules, maker]
+            if not option_scores:
+                raise ValueError("final option quoting requires a measured option_scores JSON file")
+            maker.configure_final(option_scores, option_floor, option_cap, option_min_score)
+            self.final_options = any(maker.request_score(iid) > option_min_score for iid in maker.scores)
+            if not self.final_options:
+                if risk_only:
+                    raise ValueError("group_risk needs an option_scores profile with a qualifying contract")
+                modules = [m for m in modules if m is not maker]
+            elif risk_only:
+                maker.opportunities = lambda ctx: []      # risk controls only: the maker never quotes
+        self._final_delta = {}
+        self._final_option_deltas = {}
         self.modules = modules
         self.taker_position_cap = taker_position_cap
         if taker_sndk_cap is not None and (type(taker_sndk_cap) is not int or not 1 <= taker_sndk_cap <= 45):
@@ -2271,6 +2507,10 @@ class FVEngine:
             legs = [n for n in self.names if _type(self.defs[n]) == "INDEX_TRACKING_ETF"] + \
                    sorted(n for n in self.names if _type(self.defs[n]) == "INDEX_FUTURE")
             self.groups[INDEX] = (legs, [])
+        if self.final_options:
+            if not all(g in self.groups and self._band_of(g) for g in ("ASML", INDEX)):
+                raise ValueError("final option quoting requires ASML and OB5X groups with hedge bands")
+            self.option_mm.valuation.competition = True
         self._stock_leg = {h: b for b, (st, _) in self.groups.items() for h in st if b != INDEX}
         self._grp_of = {i: b for b, (st, fu) in self.groups.items() for i in st + fu}
         self._solo = {n for n in self.names if _type(self.defs[n]) == "STOCK" and not n.endswith("_DUAL")
@@ -2354,7 +2594,7 @@ class FVEngine:
         modules' hedges in the stock legs."""
         legs, others = self.groups[b]
         pos = self._positions()
-        d = -sum(self._foreign[h] for h in legs if h in self._stock_leg)
+        d = self._final_delta.get(b, 0.0) - sum(self._foreign[h] for h in legs if h in self._stock_leg)
         for i in legs + others:
             d += self._w(i, now) * (pos.get(i, 0) + self.owed.get(i, 0.0))
         targets = ([self._option_hedge_targets] if self.prioritize_actions
@@ -2382,25 +2622,28 @@ class FVEngine:
                 side = "ask" if amt > 0 else "bid"
                 caps = {h: max(0.0, self._capacity(h, side)) * self._w(h, now) for h in stocks}
                 tot = sum(caps.values())
+                if tot <= 0 and self.final_options and b == "ASML":
+                    caps = {h: max(0.0, self._capacity(h, side)) * self._w(h, now) for h in futs}
+                    tot = sum(caps.values())
                 if tot <= 0:
                     continue
                 amt = math.copysign(min(abs(amt), tot), amt)
                 if self.prioritize_actions and b != INDEX:
                     # The stock and dual have equal delta per lot, so compare executable prices directly.
-                    hedge_ctx = Ctx(self._ex, self.defs, stocks, now)
+                    hedge_ctx = Ctx(self._ex, self.defs, caps, now)
                     touch = "bid" if side == "ask" else "ask"
-                    legs = [(quote[0], min(caps[h], quote[1]), h) for h in stocks
+                    legs = [(quote[0], min(caps[h], quote[1] * self._w(h, now)), h) for h in caps
                             if caps[h] and (quote := hedge_ctx.best(h, touch, True))]
                     remaining = abs(amt)
                     for _, depth, h in sorted(legs, reverse=side == "ask"):
                         size = min(depth, remaining)
-                        self.owed[h] -= math.copysign(size, amt)
+                        self.owed[h] -= math.copysign(size / self._w(h, now), amt)
                         remaining -= size
                     amt = math.copysign(abs(amt) - remaining, amt)
                     if not amt:
                         continue
                 else:
-                    for h in stocks:
+                    for h in caps:
                         self.owed[h] -= amt * caps[h] / tot / self._w(h, now)
                 self.stats["band"]["hedges"] += 1
                 self.stats["band"]["lots"] += abs(amt)
@@ -2560,6 +2803,8 @@ class FVEngine:
                         cb(tr.order_id, q, tr.price, now)
                     if options:
                         options.record_fill(n, q, plans)
+                        if self.final_options and options is self.option_mm:
+                            options.count_fill(tr.order_id, q, tr.price, f)
                     elif module == "stock_reversion":
                         self.stock_reversion.record_fill(n, q, tr.price)
                     elif plans:
@@ -2662,8 +2907,15 @@ class FVEngine:
                                               if positions.get(iid, 0) == state[0]}
         if self.option_mm:
             self.option_mm.reset_sweeps()
+            if self.final_options:
+                self.option_mm._quote_anchor.clear()
+                self.option_mm.futures_offset.clear()
+                self.option_mm.future_bots = None
+                self.option_mm.future_books.clear()
         if not any(exchange.get_positions().values()):
             self.owed.clear()
+            self._final_delta.clear()
+            self._final_option_deltas.clear()
             self._option_hedge_targets.clear()
             self._foreign.clear()
             self._resid_since.clear()
@@ -2695,7 +2947,49 @@ class FVEngine:
     def shutdown_flatten_instruments(self):
         return getattr(self.stock_reversion, "inputs", ())
 
+    def _attach_option_reference(self, ctx):
+        sources = {iid for refs in self.option_mm.valuation.sources.values() for iid in refs}
+        ctx.option_reference = {iid: self.option_mm.reference(ctx, iid, self.fair) for iid in sources}.get
+
+    def _final_risk(self, ctx):
+        """Use actual account positions for admission, including working orders and hedge debt."""
+        if not hasattr(ctx, "option_reference"):
+            self._attach_option_reference(ctx)
+        rows = self.option_mm.valuation.snapshot(ctx)
+        weights = {inst: (group, self._w(inst, ctx.now), False)
+                   for group in ("ASML", INDEX) for legs in self.groups[group] for inst in legs}
+        weights.update({inst: (row["underlying"], row["delta"], True)
+                        for inst, row in rows.items() if row["underlying"] in ("ASML", INDEX)})
+        orders = defaultdict(int)
+        for inst in weights:
+            current = ctx.orders.get(inst, {})
+            for order in current.values():
+                orders[inst, order.side] += order.volume
+            for side in ("bid", "ask"):
+                oid = self._quotes.get((inst, side))
+                if oid is not None and oid not in current:
+                    orders[inst, side] += self._quote_left.get(oid, 0)
+        return _OptionGroupRisk(weights, ctx.pos, orders, self.owed, self.option_mm.cap)
+
     def _update_option_hedges(self, ctx):
+        if self.final_options:
+            self._attach_option_reference(ctx)
+            net = defaultdict(float)
+            for inst, row in self.option_mm.valuation.snapshot(ctx).items():
+                lots = ctx.pos.get(inst, 0)
+                if not lots:
+                    continue
+                weight = row["delta"]
+                if weight is not None:
+                    self._final_option_deltas[inst] = weight
+                elif inst in self._final_option_deltas:
+                    weight = self._final_option_deltas[inst]
+                if weight is not None:
+                    net[row["underlying"]] += lots * weight
+            # The existing 40/70 group band hedges the net delta. Per-fill option
+            # hedge targets would count the same exposure a second time.
+            self._final_delta = dict(net)
+            return
         if not self.prioritize_actions:
             for strategy in self._option_strategies.values():
                 for ref, adjustment in strategy.hedge_adjustments(ctx):
@@ -2828,10 +3122,15 @@ class FVEngine:
             if self._used(now_ns(exchange)) != used:
                 quote_ctx = Ctx(exchange, self.defs, self.names, now_ns(exchange))
             if self.option_mm and (quote_ctx is not ctx or self.option_mm.sweep_window is not None):
+                if self.final_options:
+                    self._attach_option_reference(quote_ctx)
                 option_quotes = self.option_mm.opportunities(quote_ctx)
             quotes = self._select_quotes(quote_ctx, quotes + option_quotes)
         elif self.option_mm:
-            quote_ctx = Ctx(exchange, self.defs, self.option_mm.inputs, now_ns(exchange))
+            names = self.names if self.final_options else self.option_mm.inputs
+            quote_ctx = Ctx(exchange, self.defs, names, now_ns(exchange))
+            if self.final_options:
+                self._attach_option_reference(quote_ctx)
             quotes.extend(self.option_mm.opportunities(quote_ctx))
             if self.option_mm.max_quote_sides is not None:
                 self._observe_quote_flow(exchange, quotes, quote_ctx.now)
@@ -3396,6 +3695,12 @@ class FVEngine:
                 room = (self._taker_trial_room(o.instrument, o.side, refresh_risk=True)
                         if o.instrument in self._taker_risk_stocks else self._taker_trial_room(o.instrument, o.side))
                 size = min(size, room)
+            if size > 0 and self.final_options and (
+                    o.instrument in self.option_mm.valuation.sources
+                    or self._grp_of.get(o.instrument) in ("ASML", INDEX)):
+                risk = self._final_risk(Ctx(exchange, self.defs, self.names, now_ns(exchange)))
+                if o.instrument in risk.weights:
+                    size = risk.room(o.instrument, o.side, size)
             if plan_ok is None or size < 1:
                 skip(o, "limit")
                 continue
@@ -3526,6 +3831,8 @@ class FVEngine:
             size = min(size, int(room / abs(ratio)))
         if size < 1 or (for_update and same_price and size >= cur.volume >= max(1, size // 2)):
             return 0.0
+        if hasattr(o, "option_score"):
+            return o.option_score * size / self.option_mm.size
         book = ctx.books.get(inst)
         levels = (book.bids if side == "bid" else book.asks) if book else ()
         # A new order queues behind displayed volume at its own price; an existing order keeps its place.
@@ -3561,6 +3868,8 @@ class FVEngine:
                 self._quote_px[r.order_id] = o.price
                 self._quote_left[r.order_id] = self._batch_sizes.get(key, 0)
                 self._take_plans[r.order_id] = (o.module, o.plans, o.group)
+                if self.final_options and o.module == OptionMM.name:
+                    self.option_mm.quote_live(r.order_id, o)
 
     def _quote_rank(self, inst):
         t = _type(self.defs[inst])
@@ -3629,12 +3938,17 @@ class FVEngine:
             kv[1] is not None,
             -(self._quote_value(ctx, kv[1], for_update=True) if self.prioritize_actions and kv[1] else 0),
             self._quote_rank(kv[0][0]),
+            -getattr(kv[1], "option_score", 0.0),
         ))
-        option_mark = None             # _sent.total before this key's actions, if it is an option
+        risk = self._final_risk(ctx) if self.final_options else None
+        option_mark = option_iid = None
         try:
             for (inst, side), o in order:
                 if option_mark is not None:
-                    self._count_option_requests(option_mark)
+                    if self.option_budget_per_s is not None:
+                        self._count_option_requests(option_mark)
+                    if self.final_options:
+                        self.option_mm.count_requests(option_iid, self._sent.total - option_mark)
                     option_mark = None
                 now = now_ns(exchange)
                 if o is not None and o.module == "option_mm" and not self.option_mm.sweep_allows(inst, now):
@@ -3646,14 +3960,21 @@ class FVEngine:
                 if oid and cur is None:
                     del self._quotes[(inst, side)]
                     oid = None
+                guarded = risk is not None and inst in risk.weights
+                if guarded and cur and risk.room(inst, side, cur.volume, existing=cur.volume) < cur.volume:
+                    o = None
+                if inst in self._option_insts and (self.final_options or self.option_budget_per_s is not None):
+                    option_mark, option_iid = self._sent.total, inst
                 if inst in self._option_insts and self.option_budget_per_s is not None:
                     # options get the idle budget only; withdrawing a quote (o None) or one now through fair is
                     # always allowed
                     if o is not None and self._option_budget(now) < (2 if cur else 1):
-                        if not cur or o.edge + (cur.price - o.price) * (1 if side == "ask" else -1) >= -1e-9:
+                        old_edge = o.edge + (cur.price - o.price) * (1 if side == "ask" else -1) if cur else 0
+                        floor = self.option_mm.FINAL_FLOORS[self.option_mm.arms[inst]] if hasattr(o, "option_score") else 0
+                        if not cur or (old_edge >= floor - 1e-9
+                                       and (not hasattr(o, "option_score") or cur.volume <= o.size)):
                             continue
                         o = None
-                    option_mark = self._sent.total
                 size = hard = risk_size = 0
                 if o is not None:
                     hard = int(self._capacity(inst, side, replacing_quote=True))
@@ -3661,6 +3982,22 @@ class FVEngine:
                         hard = min(hard, self._close_room(o, replacing=True))
                     risk_size = hard
                     size = min(o.size, hard)
+                    if guarded:
+                        if hasattr(o, "option_score"):
+                            maker = self.option_mm
+                            maker.cap_checks += 1
+                            group, _, _ = risk.weights[inst]
+                            pos = risk.positions.get(inst, 0)
+                            bid, ask = risk.working[inst, "bid"], risk.working[inst, "ask"]
+                            sign = 1 if side == "bid" else -1
+                            other = risk.gross[group] - max(abs(pos + bid), abs(pos - ask))
+                            held = cur.volume if cur else 0
+                            if other + sign * pos + risk.working[inst, side] - held + size > maker.cap:
+                                maker.cap_bound += 1
+                            if risk.room(inst, side, size, existing=held) < size:
+                                maker.risk_bound += 1
+                        risk_size = min(risk_size, risk.room(inst, side, hard, existing=cur.volume if cur else 0))
+                        size = min(size, risk_size)
                     if o.band:
                         risk_size = min(risk_size, int(self._band_room(inst, side, now)))
                         size = min(size, risk_size)
@@ -3707,7 +4044,11 @@ class FVEngine:
                             if o.module != "option_mm" and not o.close_only:
                                 self._quotes.pop((inst, side), None)
                             continue
-                        if size != cur.volume and exposure.room(inst, side, size) == size:
+                        extra = max(0, size - cur.volume)
+                        if (size != cur.volume and exposure.room(inst, side, size) == size
+                                and (not guarded or not extra or risk.room(inst, side, extra) == extra)):
+                            if guarded and extra:
+                                risk.reserve(inst, side, extra)
                             self._sent.append(now)
                             exposure.reserve(inst, side, size)
                             batch.amend(inst, order_id=oid, volume=size)
@@ -3746,10 +4087,14 @@ class FVEngine:
                     self._quotes.pop((inst, side), None)
                     if size < 1 or self._used(now) >= self.budget - int(self.prioritize_actions and self.budget > 1):
                         continue
+                if guarded:
+                    size = risk.room(inst, side, size)
                 size = exposure.room(inst, side, size)
                 if size < 1:
                     continue
                 exposure.reserve(inst, side, size)
+                if guarded:
+                    risk.reserve(inst, side, size)
                 self._sent.append(now)
                 self._batch_new[(inst, side)] = size
                 self._batch_sizes[(inst, side)] = size
@@ -3759,4 +4104,7 @@ class FVEngine:
                                                               order_type="limit")))
         finally:
             if option_mark is not None:
-                self._count_option_requests(option_mark)
+                if self.option_budget_per_s is not None:
+                    self._count_option_requests(option_mark)
+                if self.final_options:
+                    self.option_mm.count_requests(option_iid, self._sent.total - option_mark)
