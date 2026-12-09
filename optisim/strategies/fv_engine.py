@@ -291,6 +291,9 @@ class _SyncBatch:
     def delete(self, inst, **kw):
         return self._do(self.ex.delete_order, inst, kw)
 
+    def delete_orders(self, inst):
+        return self._do(self.ex.delete_orders, inst, {})
+
     def flush(self):
         pass
 
@@ -1153,6 +1156,7 @@ class Bot625Taker(Module):
     STOCKS = ("MU", "PLTR", "RDDT", "SNDK", "UBER", "TSLA", "NVDA")
     LEVELS = (0.03, 0.05, 0.08)
     LOG_TAKER, LOG_DETECTIONS = "taker.csv", "detections.csv"
+    fill_rate = 0.9                  # EWMA share of IOCs that fill (replay/live: ~0.9 for the 625 taker)
 
     def _bot_order(self, s, volume):
         """A new order of one of the bots this taker picks off (the 625-lot bot)."""
@@ -1429,6 +1433,7 @@ class Bot625Taker(Module):
             f2 = self._fair_now(ctx, r["stock"])
             sg = 1 if r["side"] == "bid" else -1
             q = r["filled"]
+            self.fill_rate += 0.05 * ((q > 0) - self.fill_rate)
             avg = r["notional"] / q if q else None
             r["edge"] = sg * (r["fair"] - avg) * q if q else 0.0
             r["markout"] = sg * (f2 - r["fair"]) * q if q and f2 is not None else 0.0
@@ -1461,6 +1466,7 @@ class FutBotTaker(Bot625Taker):
     name = "fut_bot_taker"
     LEVELS = (0.10, 0.15, 0.20)
     LOG_TAKER, LOG_DETECTIONS = "fut_taker.csv", "fut_detections.csv"
+    fill_rate = 0.6
 
     def __init__(self, duals=False, etf=False, edge=0.10, skew=0.0, **kw):
         super().__init__(edge=edge, skew=skew, arm_after_s=0.0, price_at_level=True, **kw)
@@ -2298,7 +2304,7 @@ class FVEngine:
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0,
                  taker_strict=False, fut_requote_ticks=None, taker_pair_cap=None, taker_pair_rank=False,
                  mid_pass_taker=False, taker_order_feed=False, group_risk=False, fut_taker_duals=False,
-                 fut_taker_etf=False):
+                 fut_taker_etf=False, select_tiers=False, requote_delete_all=False):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -2360,6 +2366,12 @@ class FVEngine:
         taker_pair_cap: own-position cap of the 625 taker in the shared-limit pair stocks (MU/UBER, PLTR/SNDK)
         instead of taker_position_cap; the pair value limit (MU_UBER_LIMIT) still applies to the combination.
         taker_pair_rank: among competing 625 takes, those that move their pair value towards 0 go first.
+        select_tiers: request selector. Tier 1 hedges and tier 2 IOC takes go before tier 3 quote updates (the
+        pass order); within tier 2 the 625 and futures-bot IOCs rank by displayed value x the taker's fill rate
+        (EWMA); within tier 3 quote updates rank by the instrument's EWMA realised edge per quote request (seed
+        0.4, half-life 60 s, 20 pseudo-requests), removals first.
+        requote_delete_all: a two-sided requote of a futures/dual/ETF quote pair sends one delete_orders for the
+        instrument instead of two deletes (3 requests instead of 4); only when our two quotes are its only orders.
         fut_taker_duals / fut_taker_etf: the fut_bot_taker module (FutBotTaker) also picks off the ASML_DUAL/SAP_DUAL
         100/150-lot bots / the OB5X_ETF 500/750-lot bots (default: the ASML futures only).
         taker_order_feed: the 625 taker also detects from the per-order feed (live: --order-feed): a new 625-lot limit
@@ -2464,6 +2476,8 @@ class FVEngine:
             raise ValueError("taker_request_reserve must be a nonnegative integer below max_actions_per_s")
         self.taker_request_reserve = taker_request_reserve
         self.taker_rank_value = taker_rank_value
+        self.select_tiers, self.requote_delete_all = bool(select_tiers), bool(requote_delete_all)
+        self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         if taker_arm_after_s is not None and (not math.isfinite(taker_arm_after_s) or taker_arm_after_s < 0):
             raise ValueError("taker_arm_after_s must be finite and nonnegative")
         if self.taker_stocks is not None:
@@ -2869,6 +2883,8 @@ class FVEngine:
                         f = mark["fair"] if mark else None
                     if f is not None:   # edge captured vs fair, per lot (sell above / buy below fair)
                         self.stats[module]["edge_lots"] += (f - tr.price) * q
+                        if module in MM_MODULES:
+                            self._qv_edge[n] += (f - tr.price) * q
                         if self.ctl is not None and module in MM_MODULES:
                             self.ctl.on_quote_fill(now, n, q, tr.price, f, self._w(n, now))
                     if self.fill_log is not None:
@@ -3672,12 +3688,14 @@ class FVEngine:
                     and self._exit_lots(m, o.instrument, o.side) > 0:
                 ranked.append((o, self._exit_lots(m, o.instrument, o.side)))   # exit only, capped at the position
         ranked.sort(key=lambda item: (not item[0].close_only, -self._take_priority(*item, ctx)))
-        if self.taker_rank_value:
-            slots = [i for i, (o, _) in enumerate(ranked) if o.module == Bot625Taker.name and not o.close_only]
+        if self.taker_rank_value or self.select_tiers:
+            iocs = (Bot625Taker.name, FutBotTaker.name) if self.select_tiers else (Bot625Taker.name,)
+            fill = (lambda o: mods[o.module].fill_rate) if self.select_tiers else (lambda o: 1.0)
+            slots = [i for i, (o, _) in enumerate(ranked) if o.module in iocs and not o.close_only]
             if len(slots) > 1:
                 takes = sorted((ranked[i] for i in slots),
                                key=lambda item: (self.taker_pair_rank and not self._pair_toward_zero(item[0], ctx),
-                                                 -self._taker_displayed_value(item[0], ctx)))
+                                                 -self._taker_displayed_value(item[0], ctx) * fill(item[0])))
                 for i, take in zip(slots, takes):
                     ranked[i] = take
 
@@ -4010,16 +4028,41 @@ class FVEngine:
                     option_working.add(key)
         # the budget goes first to removing quotes, then by fills per action (live 4 Dec):
         # ETF > futures on a stock > X_DUAL with futures (ASML_DUAL) > other X_DUAL > index futures
+        if self.select_tiers:
+            half = 0.5 ** ((now - self._qv_t) / 60e9) if self._qv_t is not None else 1.0
+            self._qv_t = now
+            for d in (self._qv_edge, self._qv_req):
+                for k in d:
+                    d[k] *= half
+        qv = (lambda i: -(self._qv_edge[i] + 0.4 * 20) / (self._qv_req[i] + 20)) if self.select_tiers else (lambda i: 0)
+        bulk, bulk_done = set(), set()
+        if self.requote_delete_all:
+            for inst in {k[0] for k, o in want.items() if o is not None}:
+                ob, oa = want.get((inst, "bid")), want.get((inst, "ask"))
+                ib, ia = self._quotes.get((inst, "bid")), self._quotes.get((inst, "ask"))
+                if (ob is None or oa is None or ib is None or ia is None or inst in self._option_insts
+                        or ob.close_only or oa.close_only or ob.module == "option_mm" or oa.module == "option_mm"):
+                    continue
+                live = exchange.get_outstanding_orders(inst)
+                if set(live) != {ib, ia}:
+                    continue
+                if abs(live[ib].price - ob.price) > 1e-9 and abs(live[ia].price - oa.price) > 1e-9:
+                    bulk.add(inst)
         order = sorted(want.items(), key=lambda kv: (
             kv[1] is not None,
             -(self._quote_value(ctx, kv[1], for_update=True) if self.prioritize_actions and kv[1] else 0),
+            qv(kv[0][0]),
             self._quote_rank(kv[0][0]),
             -getattr(kv[1], "option_score", 0.0),
         ))
         risk = self._final_risk(ctx) if self.final_options else None
         option_mark = option_iid = None
+        qv_mark = qv_inst = None
         try:
             for (inst, side), o in order:
+                if qv_mark is not None:
+                    self._qv_req[qv_inst] += self._sent.total - qv_mark
+                qv_mark, qv_inst = self._sent.total, inst
                 if option_mark is not None:
                     if self.option_budget_per_s is not None:
                         self._count_option_requests(option_mark)
@@ -4138,7 +4181,7 @@ class FVEngine:
                     self._sent.append(now)
                     batch.delete(inst, order_id=oid)
                     continue
-                if not can_add or not self._routine_quote_room(now, actions=2 if cur else 1):
+                if not can_add or not self._routine_quote_room(now, actions=2 if cur and inst not in bulk_done else 1):
                     if self.taker_request_reserve and cur and not o.close_only:
                         old_edge = o.edge + (cur.price - o.price) * (1 if side == "ask" else -1)
                         if old_edge < -1e-9:
@@ -4158,8 +4201,15 @@ class FVEngine:
                         batch.delete(inst, order_id=oid)
                         continue
                     size = min(size, int(self._capacity(inst, side)))   # counts the old quote as if it fills
-                    self._sent.append(now)
-                    batch.delete(inst, order_id=oid)
+                    if inst in bulk:
+                        if inst not in bulk_done:     # one delete_orders removes both our quotes
+                            bulk_done.add(inst)
+                            self._sent.append(now)
+                            batch.delete_orders(inst)
+                            self.stats["requote"]["delete_orders"] += 1
+                    else:
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=oid)
                     self._quotes.pop((inst, side), None)
                     if size < 1 or self._used(now) >= self.budget - int(self.prioritize_actions and self.budget > 1):
                         continue
@@ -4179,6 +4229,8 @@ class FVEngine:
                 inserts.append(((inst, side), o, batch.insert(inst, price=o.price, volume=size, side=side,
                                                               order_type="limit")))
         finally:
+            if qv_mark is not None:
+                self._qv_req[qv_inst] += self._sent.total - qv_mark
             if option_mark is not None:
                 if self.option_budget_per_s is not None:
                     self._count_option_requests(option_mark)

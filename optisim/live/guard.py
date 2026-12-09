@@ -161,6 +161,10 @@ class _Pending:
         return self.resp
 
 
+class _OK:
+    success, error_reason, order_id = True, None, None
+
+
 class _Batch:
     """Order actions sent without waiting for each reply. Live (optibook client): each coroutine is
     scheduled on optibook's asyncio loop at once, in call order (so a delete goes out before the insert
@@ -212,6 +216,21 @@ class _Batch:
         self.s._inflight.pop(order_id, None)
         meta = ("delete", instrument_id, order_id, None, None, None, None)
         p = self.s._submit(meta, lambda e: e.delete_order(instrument_id, order_id), None)
+        if p.fut is not None:
+            self.items.append(p)
+        return p
+
+    def delete_orders(self, instrument_id):
+        if not self.live:
+            return _Pending(self.s.delete_orders(instrument_id) or _OK)
+        for oid in [k for k, v in self.s._inflight.items() if v[0] == instrument_id]:
+            self.s._inflight.pop(oid, None)
+
+        async def remote(e):
+            await e.delete_orders(instrument_id)
+            return _OK
+        meta = ("delete_orders", instrument_id, None, None, None, None, None)
+        p = self.s._submit(meta, remote, None)
         if p.fut is not None:
             self.items.append(p)
         return p
