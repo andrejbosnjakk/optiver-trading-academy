@@ -37,7 +37,11 @@ _INF = float("inf")
 # -> the exchange immediately cuts the contributing positions to 90 at 2% worse than fair. ("mid", beta): weight =
 # beta * mid_linked / mid_own (fitted on notices: runs/latest_20261206/deploy18_delta_audit.py); a number: exact.
 HEDGED_LINKS = {"MU": (("UBER", ("mid", 0.81)),), "PLTR": (("SNDK", ("mid", 1.0974)),),
-                "TSLA": (("OB5X_ETF", 2.2453889 * 0.0625),), "NVDA": (("OB5X_ETF", 0.9532062 * 0.0625),)}
+                "TSLA": (("OB5X_ETF", 2.2453889 * 0.0625),) + tuple((f"OB5X_2027{m}_F", 2.2453889 * 0.25)
+                                                                    for m in ("03", "06", "09")),
+                "NVDA": (("OB5X_ETF", 0.9532062 * 0.0625),) + tuple((f"OB5X_2027{m}_F", 0.9532062 * 0.25)
+                                                                    for m in ("03", "06", "09"))}
+# OB5X futures 0.25 index units a lot (live22 TSLA notices); OB5X options (0.25 x delta) are not modelled here
 HEDGED_LIMIT, HEDGED_TARGET = 100, 90
 _OUR_ID_BASE = 10**12  # our order ids / trade ids live far away from historical ids
 
@@ -190,8 +194,8 @@ class SimExchange:
         if hedged_limits:
             code = {n: i for i, n in enumerate(self.instruments)}
             for own, links in HEDGED_LINKS.items():
-                if own in code and all(l in code for l, _ in links):
-                    self._hedged[code[own]] = [(code[l], w) for l, w in links]
+                if own in code and any(l in code for l, _ in links):
+                    self._hedged[code[own]] = [(code[l], w) for l, w in links if l in code]
             self.violations["hedged_cut"] = 0
             self.hedged_cost = 0.0
             self.hedged_cuts_by = {}

@@ -56,6 +56,10 @@ MU_UBER_STOCKS = ("MU", "UBER")
 # logs19 notices (1.0974, all within 0.2 lots). The pre-trade limit keeps |value_A| <= 95 on the worst case.
 SHARED_LIMIT_PAIRS = {"MU": ("UBER", 0.81), "PLTR": ("SNDK", 1.0974)}
 ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625}
+# The same limit also counts OB5X futures (0.25 index units a lot) and OB5X options (0.25 x delta a lot): live22's 19
+# TSLA notices (10:45:44-10:46:17), where one OB5X_202706_F lot moved the value 0.57 = 2.245 x 0.25 and one deep ITM
+# OB5X_202703_080C lot 0.53-0.56. value = own + w x (0.0625 ETF + 0.25 futures + 0.25 delta options).
+INDEX_UNIT = {"INDEX_TRACKING_ETF": 1.0, "INDEX_FUTURE": 4.0, "INDEX_OPTION": 4.0}   # x the ETF weight
 
 
 class _HedgedExposure:
@@ -66,11 +70,17 @@ class _HedgedExposure:
         self.legs = {stock: [(stock, 1.0)] for stock, definition in engine.defs.items()
                      if _type(definition) == "STOCK"}
         self.legs["OB5X_ETF"] = list(ETF_HEDGE_WEIGHTS.items())
+        for inst, definition in engine.defs.items():
+            t = _type(definition)
+            if t == "INDEX_FUTURE" or (t == "INDEX_OPTION" and getattr(definition, "index_id", INDEX) == INDEX):
+                scale = INDEX_UNIT[t] * (engine._index_option_delta(inst) if t == "INDEX_OPTION" else 1.0)
+                self.legs[inst] = [(stock, w * scale) for stock, w in ETF_HEDGE_WEIGHTS.items() if w * scale]
         positions = exchange.get_positions()
-        self.low = {stock: float(positions.get(stock, 0)) for stock in self.legs if stock != "OB5X_ETF"}
+        self.stocks = {stock for stock, definition in engine.defs.items() if _type(definition) == "STOCK"}
+        self.low = {stock: float(positions.get(stock, 0)) for stock in self.stocks}
         self.high = self.low.copy()
         for inst in self.legs.keys() & engine.defs.keys():
-            if inst == "OB5X_ETF":
+            if inst not in self.stocks:
                 for stock, weight in self.legs[inst]:
                     value = positions.get(inst, 0) * weight
                     self.low[stock] = self.low.get(stock, 0.0) + value
@@ -83,23 +93,26 @@ class _HedgedExposure:
                 if oid is not None and oid not in orders:
                     self.reserve(inst, side, engine._quote_left.get(oid, 0))
 
+    # a leg's weight is signed (puts): buying a put moves the stock's value down, so it uses the low bound
     def room(self, inst, side, volume):
-        bounds = self.high if side == "bid" else self.low
-        sign = 1 if side == "bid" else -1
         for stock, weight in self.legs.get(inst, ()):
-            volume = min(volume, math.floor((HEDGED_LIMIT - sign * bounds.get(stock, 0.0) + 1e-9) / weight))
+            sign = (1 if side == "bid" else -1) * (1 if weight > 0 else -1)
+            bound = (self.high if sign > 0 else self.low).get(stock, 0.0)
+            volume = min(volume, math.floor((HEDGED_LIMIT - sign * bound + 1e-9) / abs(weight)))
         return max(0, volume)
 
     def over_limit(self, inst, side):
-        bounds = self.high if side == "bid" else self.low
-        sign = 1 if side == "bid" else -1
-        return any(sign * bounds.get(stock, 0.0) > HEDGED_LIMIT + 1e-9 for stock, _ in self.legs.get(inst, ()))
+        for stock, weight in self.legs.get(inst, ()):
+            sign = (1 if side == "bid" else -1) * (1 if weight > 0 else -1)
+            if sign * (self.high if sign > 0 else self.low).get(stock, 0.0) > HEDGED_LIMIT + 1e-9:
+                return True
+        return False
 
     def reserve(self, inst, side, volume):
-        bounds = self.high if side == "bid" else self.low
-        sign = 1 if side == "bid" else -1
         for stock, weight in self.legs.get(inst, ()):
-            bounds[stock] = bounds.get(stock, 0.0) + sign * weight * volume
+            sign = (1 if side == "bid" else -1) * (1 if weight > 0 else -1)
+            bounds = self.high if sign > 0 else self.low
+            bounds[stock] = bounds.get(stock, 0.0) + sign * abs(weight) * volume
 
 
 IOC_FENCE_NS = 5_000_000              # after an IOC's reply, wait this long for its fills to be applied
@@ -2478,6 +2491,7 @@ class FVEngine:
         self.taker_rank_value = taker_rank_value
         self.select_tiers, self.requote_delete_all = bool(select_tiers), bool(requote_delete_all)
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
+        self._index_deltas = {}
         if taker_arm_after_s is not None and (not math.isfinite(taker_arm_after_s) or taker_arm_after_s < 0):
             raise ValueError("taker_arm_after_s must be finite and nonnegative")
         if self.taker_stocks is not None:
@@ -3407,6 +3421,16 @@ class FVEngine:
         pos = self._positions().get(inst, 0) * sign
         return max(0, cap - pos)
 
+    def _index_option_delta(self, inst):
+        """Black-Scholes delta of an OB5X option (0..1 calls, -1..0 puts): the option maker's latest mark, else the
+        last valid one, else +-0.5."""
+        row = self.option_mm.valuation.rows.get(inst) if self.option_mm else None
+        d = row.get("delta") if row else None
+        if d is not None:
+            self._index_deltas[inst] = d
+            return d
+        return self._index_deltas.get(inst, 0.5 if inst.endswith("C") else -0.5)
+
     def _taker_room(self, inst, side, gdelta):
         """Lots a take may add: unlimited here (the position limit applies in _takes) unless inst is in a delta
         group: then only up to the band's upper bound (no band: 0), so it never triggers a band hedge."""
@@ -3418,6 +3442,7 @@ class FVEngine:
             # The exchange's live limit-checker (per_underlying_hedged, logs9) counts an index constituent's delta as
             # position + weight/divisor * 0.0625 * OB5X_ETF position (TSLA, NVDA: exact to 1e-9 over 10 notifications);
             # index futures assumed 4x the ETF per lot (never held in logs9). Breach = instant forced cut at 2%.
+            # + 0.25 per OB5X future and 0.25 x delta per OB5X option (live22 notices, see INDEX_UNIT)
             pos = self._positions()
             v = pos.get(inst, 0)
             for n, d in self.defs.items():
@@ -3426,6 +3451,8 @@ class FVEngine:
                     v += idx_w * 0.0625 * pos.get(n, 0)
                 elif t == "INDEX_FUTURE":
                     v += idx_w * 0.25 * pos.get(n, 0)
+                elif t == "INDEX_OPTION" and pos.get(n, 0) and getattr(d, "index_id", INDEX) == INDEX:
+                    v += idx_w * 0.25 * self._index_option_delta(n) * pos.get(n, 0)
             sgn = 1 if side == "bid" else -1
             return max(0.0, self.risk_cap - sgn * v)
         band = self._band_of(b)
