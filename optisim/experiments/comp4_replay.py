@@ -63,6 +63,8 @@ VARIANTS = {
     "base": (),
     "A": A, "B": B, "C": C,
     "P": P, "BP": B + P, "CP": C + P,
+    "L22": (), "L22Q0": ("option_quote=false",),
+    "L22R": ("group_risk=true", f"option_scores={SRC / 'optisim/experiments/options_comp4/final_option_scores.json'}"),
     "O": O, "AO": A + O, "BO": B + O, "BPO": B + P + O, "APO": A + P + O, "CPO": C + P + O,
 }
 
@@ -142,7 +144,11 @@ def run_one(variant, start_text, base_ex, latency):
         requests=len(actions), quote_requests=sum(1 for a in actions if a[3] in quoted),
         peak_1s=peak((a[0] for a in actions), NS), peak_250ms=peak((a[0] for a in actions), NS // 4),
         hedged_cuts=ex.violations.get("hedged_cut"), hedged_cost=round(getattr(ex, "hedged_cost", 0.0), 1),
-        hedged_cuts_by=getattr(ex, "hedged_cuts_by", None), violations=dict(ex.violations), stop=guard.kill_reason,
+        hedged_cuts_by=getattr(ex, "hedged_cuts_by", None),
+        group_notices=dict(getattr(ex, "option_group_notices", {})), group_cut_cost=round(getattr(ex, "option_group_cost", 0.0), 1),
+        group_peaks={k: round(v, 1) for k, v in getattr(ex, "option_group_peaks", {}).items()},
+        fut_mm_fills=int(fut.get("fills", 0)), option_edge=round(sum(stats.get(k, {}).get("edge_lots", 0.0)
+                                                                    for k in ("option_mm", "option_take")), 1), violations=dict(ex.violations), stop=guard.kill_reason,
     )
     (case / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return result
@@ -162,6 +168,62 @@ def purge_stale(ex, events, start, max_age_ns=600 * NS):
     return len(stale)
 
 
+def group_cut_sim(events, latency):
+    """SimExchange plus the ASML/OB5X option-group cut model of options_comp4/quote_replay.py (RoundExchange,
+    without its seed tape): |group delta| > 100 -> cut to 90 at 2% worse than mid; counted per group."""
+    import math
+    from collections import Counter
+    from optisim.sim_exchange import SimExchange, _OptionDeltaContext
+
+    class GroupCutSim(SimExchange):
+        def __init__(self, events, latency_ms):
+            super().__init__(events, latency_ms=latency_ms, hedged_limits=True, order_feed=True)
+            self.option_group_peaks, self.option_group_notices, self.option_group_cost = Counter(), Counter(), 0.0
+            self.option_groups = {n: self._group_members[self._under_names.index(n)]
+                                  for n in ("ASML", "OB5X") if n in self._under_names}
+            self.last_option_delta = {}
+
+        def _delta_unit(self, index, ts=None):
+            iid = self.instruments[index]
+            if iid not in self._option_risk.sources:
+                return super()._delta_unit(index, ts)
+            mark = self._option_risk.mark(iid, _OptionDeltaContext(self, self._now if ts is None else ts))
+            if mark["delta"] is not None:
+                self.last_option_delta[iid] = mark["delta"]
+            return self.last_option_delta.get(iid, 0.5 if mark["kind"] == "CALL" else -0.5)
+
+        def _check_hedged(self, ts):
+            super()._check_hedged(ts)
+            for name, legs in self.option_groups.items():
+                terms = [(i, self._delta_unit(i, ts), self._pos[i]) for i in legs if self._pos[i]]
+                value = sum(w * p for _, w, p in terms)
+                self.option_group_peaks[name] = max(self.option_group_peaks[name], abs(value))
+                if abs(value) <= 100:
+                    continue
+                self.option_group_notices[name] += 1
+                if self.hedged_listener is not None:
+                    self.hedged_listener(ts, name)
+                sign = math.copysign(1, value)
+                same = [(i, abs(w), p) for i, w, p in terms if sign * w * p > 0]
+                total = sum(w * abs(p) for _, w, p in same)
+                for i, w, p in same:
+                    mid = self._mid(i)
+                    if mid is None:
+                        continue
+                    qty = min(abs(p), math.ceil((abs(value) - 90) * abs(p) / total - 1e-9))
+                    if qty < 1:
+                        continue
+                    d = 1 if p > 0 else -1
+                    px = mid * (1 - 0.02 * d)
+                    self._pos[i] -= d * qty
+                    self._cash[i] += d * qty * px
+                    self.option_group_cost += qty * mid * 0.02
+                    self.fills_log.append((ts, self.instruments[i], "ask" if p > 0 else "bid", px, qty, "penalty",
+                                           -1, -1, -1, self._pos[i]))
+
+    return GroupCutSim(events, latency)
+
+
 def run_slice(start_text, variants, latency):
     from optisim.data import load_events, to_ns
     from optisim.sim_exchange import SimExchange
@@ -171,7 +233,10 @@ def run_slice(start_text, variants, latency):
         return []
     start = to_ns(start_text)
     events = load_events(DATA, end_ns=start + 612 * NS)
-    base = SimExchange(events, latency_ms=latency, hedged_limits=True, order_feed=True)   # polled only by O
+    if os.environ.get("C4_GROUP_CUTS"):
+        base = group_cut_sim(events, latency)
+    else:
+        base = SimExchange(events, latency_ms=latency, hedged_limits=True, order_feed=True)   # polled only by O
     base._advance_to(start - 1)
     purge_stale(base, events, start)
     return [run_one(v, start_text, base, latency) for v in todo]
@@ -200,7 +265,10 @@ def main_report(variants, latency):
             rows.append(r)
     df = pd.DataFrame(rows)
     df["taker_lots_min"] = df.taker_lots / 10
-    cols = ["pnl", "taker_lots_min", "taker_edge", "det_sent", "det_budget", "det_group", "det_cooldown",
+    if "group_notices" in df:
+        df["asml_notices"] = df.group_notices.map(lambda d: (d or {}).get("ASML", 0))
+        df["hedge_cost_h"] = df.hedge_cost * 6
+    cols = ["pnl", "asml_notices", "group_cut_cost", "hedge_cost_h", "fut_mm_fills", "option_edge", "taker_lots_min", "taker_edge", "det_sent", "det_budget", "det_group", "det_cooldown",
             "det_limit", "fut_mm_net", "fut_mm_edge", "hedge_cost", "idx_mm_edge", "requests", "quote_requests",
             "hedged_cuts", "hedged_cost"]
     cols = [c for c in cols if c in df]
