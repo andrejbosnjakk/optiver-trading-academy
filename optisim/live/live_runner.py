@@ -52,6 +52,18 @@ def _exchange_cls():
     return Exchange
 
 
+def _with_order_feed(factory):
+    """Every Exchange the factory makes (start and reconnects) subscribes its InfoClient to the per-order feed
+    too: optibook's Exchange builds InfoClient with book_update_type ["price"] and subscribes on connect."""
+    def make():
+        exchange = factory()
+        info = getattr(exchange, "_i", None)
+        if info is not None and hasattr(info, "_book_update_type"):
+            info._book_update_type = ["price", "order"]
+        return exchange
+    return make
+
+
 def parse_value(v):
     for cast in (int, float):
         try:
@@ -82,6 +94,11 @@ def build(argv=None):
     ap.add_argument("--cancel-on-start", action="store_true", help="restart: delete resting orders first")
     ap.add_argument("--watchdog-s", type=float, default=3.0, help="loop stall that dumps all thread stacks")
     ap.add_argument("--watchdog-exit-s", type=float, default=3.5, help="loop stall that exits for a restart")
+    ap.add_argument("--order-feed", action="store_true",
+                    help="subscribe the info feed to order events too (book_update_type price + order)")
+    ap.add_argument("--switch-interval-ms", type=float, default=None,
+                    help="sys.setswitchinterval: how long the trading thread may hold the GIL while optibook's "
+                         "network thread waits to deliver a message (Python's default 5 ms)")
     a = ap.parse_args(argv)
     a.idle_ms = min(a.idle_ms, 100.0)
     mod, cls_name = a.strategy.split(":")
@@ -94,7 +111,8 @@ def build(argv=None):
         params.setdefault("max_actions_per_s", a.max_actions_per_s)
     guard = Guard(cls(**params), max_pos=a.max_pos, max_loss=a.max_loss, max_disconnects=a.max_disconnects,
                   max_actions_per_s=a.max_actions_per_s, log_dir=a.log_dir, duration_s=a.duration_s,
-                  exchange_factory=_exchange_cls(), loss_avg_s=a.loss_avg_s,
+                  exchange_factory=_with_order_feed(_exchange_cls()) if a.order_feed else _exchange_cls(),
+                  loss_avg_s=a.loss_avg_s,
                   max_realised_loss=a.max_realised_loss,
                   end_at_ns=int(a.end_at * 1e9) if a.end_at else None, cancel_on_start=a.cancel_on_start)
     return guard, a
@@ -286,7 +304,10 @@ def main(argv=None):
     print(f"pid {os.getpid()}: kill -USR1 {os.getpid()} dumps all thread stacks"
           f"{'; console relayed to ' + os.path.join(log_dir, 'console.log') if console else ''}", file=sys.stderr)
     guard, a = build(argv)
-    exchange = _exchange_cls()()
+    if a.switch_interval_ms is not None:
+        sys.setswitchinterval(a.switch_interval_ms / 1e3)
+    print(f"GIL switch interval {sys.getswitchinterval() * 1e3:g} ms", file=sys.stderr)
+    exchange = guard.exchange_factory()
     exchange.connect()
     watchdog = Watchdog(guard, a.watchdog_s, a.watchdog_exit_s).start()
     run(exchange, guard, a.tick_ms, a.poll, a.idle_ms, watchdog=watchdog, gc_pacer=_GcPacer())

@@ -39,6 +39,40 @@ def taker(d):
                             "got_zero": g.got_zero.mean().round(3)}).to_string())
 
 
+def ioc_latency(d):
+    """625 IOC reaction path (ioc_latency.csv, wall ns on our box; the exchange's clock may be offset by a
+    constant): exchange book -> our receive -> pass start -> detection -> send call -> reply, budget wait."""
+    t = read(d, "ioc_latency.csv")
+    if t is None or not len(t):
+        return
+    stages = {
+        "book exch -> recv": t.book_recv_ns - t.book_exch_ns,
+        "recv -> pass start": t.pass_start_ns - t.book_recv_ns,
+        "pass start -> detect": t.detect_ns - t.pass_start_ns,
+        "detect -> send": t.send_ns - t.detect_ns,
+        "book exch -> send": t.send_ns - t.book_exch_ns,
+        "recv -> send": t.send_ns - t.book_recv_ns,
+        "send -> reply": t.reply_ns - t.send_ns,
+        "budget wait (waited only)": t.budget_wait_ns,
+    }
+    print(f"\n625 IOC latency (ioc_latency.csv, {len(t)} IOCs, book receive matched {t.book_recv_ns.notna().mean():.0%}; "
+          f"paths {t.path.value_counts().to_dict()}), us:")
+    rows = {k: (v.dropna() / 1e3).quantile([.1, .5, .9, .99]).round(0).tolist() + [int(v.notna().sum())]
+            for k, v in stages.items()}
+    print(pd.DataFrame(rows, index=["p10", "p50", "p90", "p99", "n"]).T.to_string())
+    if "trigger" in t and t.trigger.notna().any():
+        print(f"\nby trigger (order = per-order feed, book = aggregated book): {t.trigger.value_counts().to_dict()}")
+        rows = {}
+        for trig, g in t.groupby("trigger"):
+            rows[f"{trig}: book exch -> send"] = g.send_ns - g.book_exch_ns
+            rows[f"{trig}: order exch -> send"] = g.send_ns - g.order_exch_ns
+            rows[f"{trig}: order seen -> send"] = g.send_ns - g.order_seen_ns
+        rows["order seen -> book detect (same 625 order; < 0: book first)"] = t.book_seen_ns - t.order_seen_ns
+        rows = {k: (v.dropna() / 1e3).quantile([.1, .5, .9, .99]).round(0).tolist() + [int(v.notna().sum())]
+                for k, v in rows.items()}
+        print(pd.DataFrame(rows, index=["p10", "p50", "p90", "p99", "n"]).T.to_string())
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("log_dir")
@@ -117,6 +151,7 @@ def main(argv=None):
             print(f"  {grp or '-'}: {len(x)} hedges, {x.volume.sum()} lots, reversal rate {100 * rev.mean():.1f}%")
 
     taker(d)
+    ioc_latency(d)
     offsets(d, a.jump, a.jump_window_min, a.news_window_s)
 
 

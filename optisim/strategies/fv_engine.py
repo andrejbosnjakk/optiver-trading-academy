@@ -27,10 +27,12 @@ import sys
 import time
 from collections import deque, defaultdict
 from dataclasses import dataclass, field
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 
 R = 0.03
 INDEX = "OB5X"
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_US = timedelta(microseconds=1)
 
 
 def now_ns(exchange):
@@ -992,6 +994,8 @@ class _CompMM(Module):
     or better than its price.
     Time at best is accumulated per (inst, side, UTC hour) in best_ns, total time per hour in elapsed_ns."""
 
+    requote_ticks = 0.5               # keep a resting quote until its reference moved this many ticks
+
     def __init__(self, size, requote, skew):
         self.size, self.requote, self.skew = size, requote, skew
         self.floor = {}
@@ -1027,7 +1031,7 @@ class _CompMM(Module):
         if cur is not None and abs(cur.price - target) > 1e-9:
             ref0 = self._set_ref.get((inst, side))
             improved_on = other is not None and sgn * (other[0] - cur.price) < 1e-9   # at or better than ours
-            if ref0 is not None and abs(ref - ref0) < 0.5 * t and not improved_on:
+            if ref0 is not None and abs(ref - ref0) < self.requote_ticks * t and not improved_on:
                 return cur.price
         if cur is None or abs(cur.price - target) > 1e-9:
             self._set_ref[(inst, side)] = ref
@@ -1171,6 +1175,11 @@ class Bot625Taker(Module):
         self.markout_ns, self.cooldown_ns = int(markout_s * 1e9), int(cooldown_ms * 1e6)
         self.log = [] if keep_log else None
         self.csv = None
+        # order_feed (engine taker_order_feed): 625-lot orders from the per-order feed, by order id
+        self.order_feed = False
+        self.track = {}           # 625 order id -> dict(stock, side (the 625 order's), price, rem, exch, seen, sent)
+        self.recent_new = {}      # (stock, 625 side, price) -> (order event exch ns, wall ns we saw it), last 2 s
+        self.book_first = {}      # (stock, 625 side, price) -> wall ns the book detector first saw it, last 2 s
 
     def setup(self, defs):
         st = self.STOCKS if self.stocks_arg is None else (
@@ -1253,10 +1262,82 @@ class Bot625Taker(Module):
             self.x[s] = self.LEVELS[self.arm[s]]
         self.epoch[s] = (now + self.epoch_ns, k + 1)
 
+    def _on_order_events(self, s, events, wall):
+        for o in events:
+            if o.order_type != "limit":
+                continue
+            if o.action == "new":
+                if o.volume == 625:
+                    stamp = getattr(o, "timestamp", None)
+                    exch = (stamp - _EPOCH) // _US * 1000 if stamp is not None else None
+                    self.track[o.order_id] = dict(stock=s, side=o.side, price=o.price, rem=625, exch=exch,
+                                                  seen=wall, sent=False)
+                    self.recent_new[(s, o.side, round(o.price, 6))] = (exch, wall)
+                continue
+            t = self.track.get(o.order_id)
+            if t is None:
+                continue
+            if o.action in ("fill", "cancelled") or o.volume <= 0:
+                del self.track[o.order_id]
+            else:
+                t["rem"] = o.volume
+
+    def _prune(self, wall):
+        for d in (self.recent_new, self.book_first):
+            if len(d) > 200:
+                for k in [k for k, v in d.items() if wall - (v[1] if isinstance(v, tuple) else v) > 2_000_000_000]:
+                    del d[k]
+        if len(self.track) > 200:     # missed cancels (a reconnect): the 625 bot's orders live ~1.3 s
+            for k in [k for k, t in self.track.items() if wall - t["seen"] > 10_000_000_000]:
+                del self.track[k]
+
+    def _order_opportunities(self, ctx, fair_of):
+        """One IOC per 625 order id: at its price, for its remaining volume (the engine caps it by room)."""
+        out = []
+        for oid, t in self.track.items():
+            if t["sent"] or t["rem"] < 1:
+                continue
+            s, p = t["stock"], t["price"]
+            fs = fair_of.get(s)
+            if fs is None:
+                continue
+            f, fs = fs
+            x, tick = self.x[s], ctx.tick(s)
+            if t["side"] == "ask":          # resting 625 ask below fair: buy it
+                side, ok = "bid", p <= round_to_tick(fs - x, tick, False) + 1e-9
+            else:
+                side, ok = "ask", p >= round_to_tick(fs + x, tick, True) - 1e-9
+            if not ok:
+                continue
+            meta = dict(fair=f, x=x, best=p, vol=t["rem"], src="order", age=None, oid=oid, trigger="order")
+            size = min(t["rem"], ctx.taker_room(s, side))
+            if not self.armed or size < 1:
+                self._detect(ctx.now, s, side, p, t["rem"], f, x, "order", None,
+                             "log_only" if not self.armed else "group")
+                continue
+            o = Opp(self.name, s, side, p, int(size), (f - p) if side == "bid" else (p - f), [], "take")
+            o.meta = meta
+            out.append(o)
+        return out
+
     def opportunities(self, ctx):
         out = []
         if not self.armed:
             self._check_arm(ctx.now)
+        order_keys = set()
+        if self.order_feed and getattr(ctx, "order_events", None) is not None:
+            wall = time.time_ns()
+            for s in self.stocks:
+                self._on_order_events(s, ctx.order_events(s), wall)
+            self._prune(wall)
+            fair_of = {}
+            for s in self.stocks:
+                f = ctx.fv_bots(s)
+                if f is not None:
+                    d = ctx.gdelta(s) if ctx.in_group(s) else ctx.pos.get(s, 0)
+                    fair_of[s] = (f, f - self.skew * d)
+            out = self._order_opportunities(ctx, fair_of)
+            order_keys = {(o.instrument, o.side, round(o.price, 6)) for o in out}
         for s in self.stocks:
             self._roll_epoch(s, ctx.now)
             f = ctx.fv_bots(s)
@@ -1282,8 +1363,17 @@ class Bot625Taker(Module):
                 else:
                     vol = sum(q.volume for q in lv if ok(q.price, lim))
                 meta = dict(fair=f, x=x, best=lv[0].price, vol=vol, src=ctx.quote_src(s, opp_side, lv[0].price),
-                            age=ctx.quote_age(s, opp_side, lv[0].price))
+                            age=ctx.quote_age(s, opp_side, lv[0].price), trigger="book")
                 why = None
+                if self.order_feed:
+                    key = (s, opp_side, round(lv[0].price, 6))
+                    if key not in self.book_first:
+                        self.book_first[key] = time.time_ns()
+                    if (s, side, key[2]) in order_keys:
+                        continue           # the order path takes it in this pass
+                    if any(t["sent"] and t["stock"] == s and t["side"] == opp_side and abs(t["price"] - lv[0].price)
+                           < 1e-9 for t in self.track.values()):
+                        why = "dup"        # this 625 order id was already taken
                 if not self.armed:
                     why = "log_only"
                 elif ctx.now - self.last_sent.get((s, side), -10**18) < self.cooldown_ns:
@@ -1303,6 +1393,11 @@ class Bot625Taker(Module):
     def on_sent(self, oid, o, size, now):
         self.last_sent[(o.instrument, o.side)] = now
         m = getattr(o, "meta", {})
+        if self.order_feed:              # one IOC per 625 order id, whichever path sent it
+            side625 = "ask" if o.side == "bid" else "bid"
+            for t in self.track.values():
+                if t["stock"] == o.instrument and t["side"] == side625 and abs(t["price"] - o.price) < 1e-9:
+                    t["sent"] = True
         self._detect(now, o.instrument, o.side, m.get("best"), m.get("vol"), m.get("fair"), m.get("x"),
                      m.get("src"), m.get("age"), f"sent {size}")
         rec = dict(t=now, stock=o.instrument, side=o.side, x=m.get("x"), limit=o.price, size=size, filled=0,
@@ -1927,7 +2022,9 @@ class FVEngine:
                  mu_uber_shared_cap=False, allow_live_sap_taker=False, taker_sndk_cap=None,
                  pltr_sndk_shared_cap=False, option_budget_per_s=None, timing=False, fast_taker=False,
                  taker_levels=None, taker_price_at_level=False,
-                 value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0):
+                 value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0,
+                 taker_strict=False, fut_requote_ticks=None, taker_pair_cap=None, taker_pair_rank=False,
+                 mid_pass_taker=False, taker_order_feed=False):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -1979,7 +2076,21 @@ class FVEngine:
         the non-625 bots' pair mids; the 625 bot's quotes are noise around it (experiments/bot625_offfair.py:
         sd 0.09-0.16, the 625 bot closes the gap, the others do not move). False = median of all bots (before 5 Dec).
         fair_source: 'books' = the bots' quotes inferred from aggregated books + trade ticks (BookBots; all the live
-        client gives); 'orders' = the per-order feed (offline only: SimExchange(order_feed=True))."""
+        client gives); 'orders' = the per-order feed (offline only: SimExchange(order_feed=True)).
+        taker_strict (live22): the 625 taker gets every request it can use, quotes the rest. While a 625 detection
+        waits for budget in this pass, no quote insert, amend or requote goes out (withdrawals still do); otherwise
+        routine quote actions leave max(taker_request_reserve, 625 IOCs sent in the last second) rolling slots and
+        one slot of the 250 ms burst window free.
+        fut_requote_ticks: fut_mm (ASML futures, duals) keeps a resting quote until its reference moved this many
+        ticks (default 0.5) or a competitor is at or better than it.
+        taker_pair_cap: own-position cap of the 625 taker in the shared-limit pair stocks (MU/UBER, PLTR/SNDK)
+        instead of taker_position_cap; the pair value limit (MU_UBER_LIMIT) still applies to the combination.
+        taker_pair_rank: among competing 625 takes, those that move their pair value towards 0 go first.
+        taker_order_feed: the 625 taker also detects from the per-order feed (live: --order-feed): a new 625-lot limit
+        order X from the bots' fair -> IOC at its price for min(remaining, room), once per order id; the
+        aggregated-book detector stays as the fallback and skips levels of an order already taken ('dup').
+        mid_pass_taker: live, re-run the fast 625 path before hedges and before quote maintenance when a feed
+        message arrived during the pass (a 625 quote then waits for less than the rest of the pass)."""
         self.band = _pair(band)
         self.risk_cap = risk_cap      # bot625_taker: cap on an index constituent's exchange-side hedged delta
         self.idx_band = _pair(idx_band) or self.band or (40.0, 70.0)
@@ -1998,6 +2109,18 @@ class FVEngine:
         self.option_volatility = option_volatility
         self.option_valuation = None
         self.prioritize_actions = prioritize_actions
+        self.taker_strict = taker_strict
+        self._taker_waiting = False          # this pass: a 625 detection was skipped for budget
+        self.fut_requote_ticks = fut_requote_ticks
+        self.taker_pair_cap = taker_pair_cap
+        self.taker_pair_rank = taker_pair_rank
+        self.mid_pass_taker = mid_pass_taker
+        self.taker_order_feed = taker_order_feed
+        self._lat_pending = deque()          # (write after wall ns, row, (stock, 625 side, price), trigger)
+        self._lat_csv = None                 # live: ioc_latency.csv (one row per 625 IOC)
+        self._lat_path = None
+        self._budget_first = {}              # (stock, side, price) -> first ns it was skipped for budget
+        self._pass_wall = self._detect_wall = None
         if type(quote_action_reserve) is not int or quote_action_reserve < 0:
             raise ValueError("quote_action_reserve must be a nonnegative integer")
         self.quote_action_reserve = min(quote_action_reserve, max(0, max_actions_per_s - 2))
@@ -2049,6 +2172,14 @@ class FVEngine:
                     if levels is not None:
                         module.LEVELS = tuple(sorted(levels))
                     module.price_at_level = bool(taker_price_at_level)
+        if taker_order_feed:
+            for module in self.modules:
+                if module.name == Bot625Taker.name:
+                    module.order_feed = True
+        if fut_requote_ticks is not None:
+            for module in self.modules:
+                if module.name == "fut_mm":
+                    module.requote_ticks = float(fut_requote_ticks)
         if taker_arm_after_s is not None:
             for module in self.modules:
                 if module.name == Bot625Taker.name:
@@ -2200,6 +2331,11 @@ class FVEngine:
             if "option_take" in self._option_strategies:
                 columns.extend(("takes", "repriced_takes", "stale_takes_skipped", "large_takes"))
             self._mod_csv = open_csv("modules.csv", columns)
+            if not hasattr(exchange, "sim_time_ns") and Bot625Taker.name in self._mods:
+                self._lat_csv = open_csv("ioc_latency.csv", [
+                    "send_ns", "stock", "side", "size", "book_exch_ns", "book_recv_ns", "trigger_exch_ns",
+                    "trigger_recv_ns", "pass_start_ns", "detect_ns", "reply_ns", "budget_wait_ns", "path", "success",
+                    "trigger", "order_exch_ns", "order_seen_ns", "book_seen_ns"])
             for m in self.modules:
                 if hasattr(m, "open_log"):
                     m.open_log(self.log_dir)
@@ -2355,6 +2491,13 @@ class FVEngine:
 
     def _routine_quote_room(self, now, actions=1):
         reserve = self.taker_request_reserve
+        if self.taker_strict:
+            if self._taker_waiting:
+                return False
+            reserve = max(reserve, sum(1 for t in self._taker_sent if t > now - 1_000_000_000))
+            available = getattr(self._ex, "rate_available", None)    # behind the guard: burst window included
+            if available is not None and available() < actions + 1:
+                return False
         if not reserve:
             return True
         if self._used(now) + actions > self.budget:
@@ -2592,6 +2735,9 @@ class FVEngine:
         self._ex = exchange
         self._pc = None
         self._taker_risk_snapshot = None
+        self._taker_waiting = False
+        if self._lat_csv is not None:
+            self._pass_wall, self._lat_path = time.time_ns(), "fast"
         if self.defs is None:
             self._setup(exchange)
         now = now_ns(exchange)
@@ -2639,6 +2785,7 @@ class FVEngine:
         ctx.in_group = lambda iid: iid in self._grp_of
         ctx.taker_room = lambda iid, side: min(self._taker_room(iid, side, gdelta),
                                                self._taker_trial_room(iid, side))
+        ctx.order_events = getattr(exchange, "poll_new_order_events", None) if self.taker_order_feed else None
         ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
         ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         self._ctx = ctx
@@ -2646,6 +2793,8 @@ class FVEngine:
             self._hedged_exposure = None     # the fast path's keeps its IOC reservations for this pass
         if self._timing is not None:
             self._lap("groups_ctx")
+        if fast and self.mid_pass_taker:
+            self._mid_pass_takes(exchange)
         self._send_hedges(exchange, ctx, now)
         if self._timing is not None:
             self._lap("hedges")
@@ -2657,6 +2806,8 @@ class FVEngine:
         else:
             opps = [o for m in self.modules if m is not self.option_mm and not (fast and m.name == Bot625Taker.name)
                     for o in m.opportunities(ctx)]
+        if self._lat_csv is not None and not fast:
+            self._detect_wall, self._lat_path = time.time_ns(), "pass"
         quotes = [o for o in opps if o.kind == "quote"]
         option_quotes = []
         used = self._used(now_ns(exchange)) if self.prioritize_actions else None
@@ -2687,6 +2838,8 @@ class FVEngine:
                 quotes = self._select_quotes(quote_ctx, quotes)
         if self._timing is not None:
             self._lap("rank_quotes_post")
+        if fast and self.mid_pass_taker:
+            self._mid_pass_takes(exchange)
         self._maintain_quotes(exchange, quote_ctx, quotes)
         if self._timing is not None:
             self._lap("quotes")
@@ -2716,13 +2869,30 @@ class FVEngine:
         ctx.fv_bots = self.fair.bots_fair
         ctx.in_group = lambda iid: iid in self._grp_of
         ctx.taker_room = lambda iid, side: min(self._taker_room(iid, side, gdelta), self._taker_trial_room(iid, side))
+        ctx.order_events = getattr(exchange, "poll_new_order_events", None) if self.taker_order_feed else None
         ctx.quote_age = lambda iid, side, px: self.fair.quote_age_ms(iid, side, px, now)
         ctx.quote_src = lambda iid, side, px: self.fair.bb.src(iid, side, px) if self.fair.bb is not None else None
         ctx.fv = lambda iid, c=ctx: self.fair(iid, c, quote=True)
         ctx.fv_stock = lambda iid, c=ctx: self.fair(iid, c)
         opps = taker.opportunities(ctx)
+        if self._lat_csv is not None:
+            self._detect_wall = time.time_ns()
         if opps:
             self._takes(exchange, ctx, opps)
+
+    def _mid_pass_takes(self, exchange):
+        """Live: a feed message arrived during this pass: run the fast 625 path again on the fresh books."""
+        pending = getattr(exchange, "feed_pending", None)
+        if pending is None or not pending():
+            return
+        now = now_ns(exchange)
+        if self.fair.update(exchange, now) is False:
+            return
+        self._taker_risk_snapshot = None
+        if self._lat_csv is not None:
+            self._pass_wall, self._lat_path = time.time_ns(), "mid"
+        self.stats["mid_pass_taker"]["checks"] += 1
+        self._fast_takes(exchange, now)
 
     def _update_taker_recovery(self, now):
         reports_since = getattr(self._ex, "hedged_reports_since", None)
@@ -2769,6 +2939,8 @@ class FVEngine:
 
     def _taker_cap(self, inst):
         cap = self.taker_position_cap
+        if self.taker_pair_cap is not None and inst in self._shared_pair:
+            cap = min(self.taker_pair_cap, self.max_pos)     # the pair value limit still binds the combination
         if inst == "SNDK" and self.taker_sndk_cap is not None:
             sndk = self.taker_sndk_cap // 2 if inst in self._taker_cap_until else self.taker_sndk_cap
             cap = min(cap, sndk)
@@ -2874,6 +3046,12 @@ class FVEngine:
 
     def _slow(self, now, ctx):
         """Off the reaction path (after this pass's actions): markouts, epochs, bandit, stats log."""
+        if self._lat_csv is not None and self._lat_pending:
+            try:
+                self._flush_ioc_latency()
+            except Exception as exc:      # live-only instrumentation must never stop trading
+                self._lat_csv = None
+                print(f"[fv_engine] ioc_latency.csv off: {exc!r}", file=sys.stderr, flush=True)
         for m in self._slow_mods:
             m.slow(now, ctx)
         pending = self._taker_pending
@@ -3066,6 +3244,21 @@ class FVEngine:
                       if o.side == side and oid != quote)
         return max(0, held - working)
 
+    def _pair_toward_zero(self, o, ctx):
+        """The take moves its shared-limit pair value (MU + w UBER, PLTR + w SNDK) towards 0."""
+        pair = self._shared_pair.get(o.instrument)
+        if pair is None:
+            return False
+        primary, linked, beta = pair
+        m_primary, m_linked = _taker_book_mid(ctx.books.get(primary)), _taker_book_mid(ctx.books.get(linked))
+        if not m_primary or not m_linked:
+            return False
+        weight = beta * m_linked / m_primary
+        pos = self._positions()
+        value = pos.get(primary, 0) + weight * pos.get(linked, 0)
+        coefficient = 1.0 if o.instrument == primary else weight
+        return (1 if o.side == "bid" else -1) * coefficient * value < 0
+
     def _taker_displayed_value(self, o, ctx):
         inst, side = o.instrument, o.side
         size = min(o.size, int(self._capacity(inst, side)), self._taker_trial_room(inst, side))
@@ -3108,13 +3301,18 @@ class FVEngine:
         if self.taker_rank_value:
             slots = [i for i, (o, _) in enumerate(ranked) if o.module == Bot625Taker.name and not o.close_only]
             if len(slots) > 1:
-                takes = sorted((ranked[i] for i in slots), key=lambda item: -self._taker_displayed_value(item[0], ctx))
+                takes = sorted((ranked[i] for i in slots),
+                               key=lambda item: (self.taker_pair_rank and not self._pair_toward_zero(item[0], ctx),
+                                                 -self._taker_displayed_value(item[0], ctx)))
                 for i, take in zip(slots, takes):
                     ranked[i] = take
 
         def skip(o, why):            # bot625_taker logs every detection it did not act on, with the reason
             if why == "budget" and o.module == Bot625Taker.name:
                 self._taker_starved_until = now_ns(exchange) + TAKER_STARVED_NS
+                self._taker_waiting = True
+                if self._lat_csv is not None:
+                    self._budget_first.setdefault((o.instrument, o.side, o.price), now_ns(exchange))
             cb = getattr(mods[o.module], "on_skip", None)
             if cb is not None:
                 cb(o, why, now_ns(exchange))
@@ -3210,8 +3408,15 @@ class FVEngine:
             if self._timing is not None and o.module == Bot625Taker.name and not self._ioc_lapped:
                 self._ioc_lapped = True
                 self._timing["@pass_start_to_625_ioc"].append(time.perf_counter_ns() - self._pass_t0)
+            t_send = time.time_ns() if self._lat_csv is not None and o.module == Bot625Taker.name else None
             r = self._send(exchange, exchange.insert_order, o.instrument, price=o.price, volume=size, side=o.side,
                            order_type="ioc")
+            if t_send is not None:
+                try:
+                    self._log_ioc_latency(o, ctx, size, t_send, r)
+                except Exception as exc:      # live-only instrumentation must never stop trading
+                    self._lat_csv = None
+                    print(f"[fv_engine] ioc_latency.csv off: {exc!r}", file=sys.stderr, flush=True)
             if o.module == "option_take":
                 self._option_sent.append(sent_ns)
             if o.module == Bot625Taker.name and o.instrument in self._taker_risk_stocks:
@@ -3256,6 +3461,35 @@ class FVEngine:
             fresh = Ctx(exchange, self.defs, self.names, now)
             self._update_option_hedges(fresh)
             self._send_hedges(exchange, fresh, now)
+
+    def _log_ioc_latency(self, o, ctx, size, t_send, r):
+        """ioc_latency.csv (live): the 625 book's exchange time and local receive, the pass start, the detection,
+        the send call and its reply (wall ns), and how long the detection waited for budget."""
+        t_reply = time.time_ns()
+        stamp = getattr(ctx.books.get(o.instrument), "timestamp", None)
+        exch_us = (stamp - _EPOCH) // _US if stamp is not None else None
+        recv = self._ex.feed_recv_ns(exch_us) if hasattr(self._ex, "feed_recv_ns") else None
+        trig_exch, trig_recv = self._ex.loop_trigger() if hasattr(self._ex, "loop_trigger") else (None, None)
+        first = self._budget_first.pop((o.instrument, o.side, o.price), None)
+        if len(self._budget_first) > 2000:
+            self._budget_first.clear()
+        row = [t_send, o.instrument, o.side, size, None if exch_us is None else exch_us * 1000,
+               recv, trig_exch, trig_recv, self._pass_wall, self._detect_wall, t_reply,
+               None if first is None else t_send - first, self._lat_path, int(bool(r.success))]
+        m = getattr(o, "meta", {})
+        key = (o.instrument, "ask" if o.side == "bid" else "bid", round(o.price, 6))
+        self._lat_pending.append((t_reply + 300_000_000, row, key, m.get("trigger")))
+
+    def _flush_ioc_latency(self, force=False):
+        """Rows wait 300 ms so the order event and the book detection of the same 625 order are both known."""
+        if not self._lat_pending:
+            return
+        taker = self._mods[Bot625Taker.name]
+        wall = time.time_ns()
+        while self._lat_pending and (force or wall >= self._lat_pending[0][0]):
+            _, row, key, trigger = self._lat_pending.popleft()
+            order = taker.recent_new.get(key, (None, None))
+            self._lat_csv.writerow(row + [trigger, order[0], order[1], taker.book_first.get(key)])
 
     def _observe_quote_flow(self, exchange, quotes, now):
         poll = getattr(exchange, "poll_new_trade_ticks", None)

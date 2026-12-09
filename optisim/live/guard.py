@@ -114,6 +114,7 @@ class EventFeed:
         self.last = (None, None)     # (exchange ts ns, local receive ns) of the latest message
         self.count = 0
         self.attached_ns = None      # feed-stall clock starts here when no message has arrived yet
+        self.recv = {}               # exchange ts (us) -> local receive ns, recent messages (ioc_latency.csv)
 
     def attach(self, exchange):
         info = getattr(exchange, "_i", None)
@@ -135,6 +136,9 @@ class EventFeed:
 
     def _on_msg(self, msg):
         self.last = (msg.timestamp, time.time_ns())
+        if len(self.recv) > 50_000:
+            self.recv = {}
+        self.recv[msg.timestamp // 1000] = self.last[1]
         self.count += 1
         self.evt.set()
 
@@ -311,6 +315,24 @@ class SafeExchange:
     def _live(self):
         return hasattr(self._ex, "_e") and hasattr(self._ex, "_wrapper") and not hasattr(self._ex, "sim_time_ns")
 
+    # ---- latency instrumentation (live): the strategy's view of the info feed ----
+    def feed_pending(self):
+        """An info-feed message arrived since the loop last woke (the next pass would see it)."""
+        feed = self._g.feed
+        return feed is not None and feed.evt.is_set()
+
+    def feed_recv_ns(self, exch_us):
+        """Local receive ns of the feed message with this exchange timestamp (us, +-1), or None."""
+        feed = self._g.feed
+        if feed is None or exch_us is None:
+            return None
+        recv = feed.recv
+        return recv.get(exch_us) or recv.get(exch_us - 1) or recv.get(exch_us + 1)
+
+    def loop_trigger(self):
+        """(exchange ts ns, local receive ns) of the message that woke this pass."""
+        return self._g.trigger
+
     # ---- race-free reads of the client's trade deques (its network thread appends while we read) ----
     def _history(self, client, attr):
         store = getattr(client, attr, None) if client is not None else None
@@ -338,6 +360,13 @@ class SafeExchange:
         if items:
             self._cursor[key] = items[-1]
         return items[start:]
+
+    def poll_new_order_events(self, instrument_id):
+        """The public per-order feed (InfoClient subscribed with book_update_type ["price", "order"]), race-free."""
+        info = getattr(self._ex, "_i", None)
+        if info is None or not hasattr(info, "poll_new_orders"):
+            return []
+        return self._poll("order", instrument_id, info, "_order_history", info.poll_new_orders)
 
     def poll_new_trades(self, instrument_id):
         return self._poll("own", instrument_id, getattr(self._ex, "_e", None), "_trade_history",

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Internal: started by start.sh. Runs the engine until the end time, restarting after a stall (exit 75).
-RUN="$1"; MIN="$2"; RATE="$3"; TS="$4"
+RUN="$1"; MIN="$2"; RATE="$3"; TS="$4"; SWITCH="${5:-0.2}"
 cd "$RUN" || exit 1
 mkdir -p logs
 END=$(( $(date +%s) + MIN * 60 ))
@@ -18,7 +18,7 @@ while :; do
     --param epoch_s=10 --param bandit_hl=6 --param log_dir=logs \
     --max-pos 100 --max-actions-per-s "$RATE" --max-loss 5000 \
     --loss-avg-s 20 --max-disconnects 10 --log-dir logs --duration-s $(( MIN * 60 )) \
-    --end-at "$END" $restart &
+    --end-at "$END" --switch-interval-ms "$SWITCH" $restart &
   echo $! > py.pid
   wait $!
   status=$?
