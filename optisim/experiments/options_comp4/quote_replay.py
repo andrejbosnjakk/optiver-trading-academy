@@ -14,7 +14,7 @@ from optisim import backtest
 from optisim.data import BID, load_events, to_ns
 from optisim.live.guard import Guard
 from optisim.live.live_runner import parse_value
-from optisim.sim_exchange import SimExchange
+from optisim.sim_exchange import SimExchange, _OptionDeltaContext
 from optisim.strategies.fv_engine import FVEngine
 
 BASE = Path("runs/final_options")
@@ -75,6 +75,22 @@ class RoundExchange(SimExchange):
         self.option_groups = {n: self._group_members[self._under_names.index(n)]
                               for n in ("ASML", "OB5X") if n in self._under_names}
         self.cutoff = int(events["cutoff"])
+        self.last_option_delta = {}
+        for iid in self._option_risk.sources:
+            self._delta_unit(self._code[iid], int(events["start"]))
+
+    def _delta_unit(self, index, ts=None):
+        iid = self.instruments[index]
+        if iid not in self._option_risk.sources:
+            return super()._delta_unit(index, ts)
+        # A book side can disappear for a few milliseconds while the makers roll.
+        # Keep the last valid mark rather than changing the whole book to half-delta.
+        context = _OptionDeltaContext(self, self._now if ts is None else ts)
+        mark = self._option_risk.mark(iid, context)
+        if mark["delta"] is not None:
+            self.last_option_delta[iid] = mark["delta"]
+        default = 0.5 if mark["kind"] == "CALL" else -0.5
+        return self.last_option_delta.get(iid, default)
 
     def _begin_action(self):
         if self._now + self.latency_ns >= self.cutoff:
@@ -122,9 +138,13 @@ def replay(job):
     params = {}
     for key, value in re.findall(r"--param ([a-z_]+)=([\w,.]+)", Path("optisim/live/launch/loop.sh").read_text()):
         params[key] = parse_value(value)
-    params.update(max_actions_per_s=22, option_quote=arm == "quote",
+    params.update(max_actions_per_s=22, option_quote=arm in ("quote", "risk"),
                   option_scores=str(scores), option_min_score=threshold, keep_fill_log=True, log_dir=str(logs))
     engine = FVEngine(**params)
+    if arm == "risk":
+        if not engine.final_options:
+            raise ValueError("the risk-only arm needs a qualifying score profile")
+        engine.option_mm.opportunities = lambda ctx: []
     guard = Guard(engine, max_pos=100, max_actions_per_s=22, max_loss=5000, loss_avg_s=20,
                   max_disconnects=10, log_dir=str(logs), duration_s=590, shutdown_timeout_s=9.9)
     exchange = RoundExchange(events, latency_ms=latency)
@@ -173,17 +193,19 @@ def main():
     parser.add_argument("--starts", nargs="+", default=DEFAULT_WINDOWS)
     parser.add_argument("--latencies", nargs="+", type=float, default=[5, 25])
     parser.add_argument("--tick-ms", type=float, default=25)
+    parser.add_argument("--rounds-dir", type=Path)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--min-score", type=float, default=0.5)
     parser.add_argument("--label", default="comparison")
-    parser.add_argument("--arms", nargs="+", choices=("base", "quote"), default=["base", "quote"])
+    parser.add_argument("--arms", nargs="+", choices=("base", "quote", "risk"), default=["base", "quote"])
     args = parser.parse_args()
     if args.prepare or args.prepare_only:
         prepare(args.data, args.starts, args.output)
     if args.prepare_only:
         return
+    rounds_dir = args.rounds_dir or args.output/"rounds"
     jobs = [(p, arm, lag, args.tick_ms, args.scores, args.min_score, args.output)
-            for p in sorted((args.output/"rounds").glob("*.npz"))
+            for p in sorted(rounds_dir.glob("*.npz"))
             for lag in args.latencies for arm in args.arms]
     if not jobs:
         parser.error("No prepared replay windows")

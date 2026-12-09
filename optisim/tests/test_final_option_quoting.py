@@ -2,6 +2,9 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
+from optisim.experiments.options_comp4.quote_replay import RoundExchange
 from optisim.sim_exchange import SimExchange
 from optisim.strategies.fv_engine import Ctx, FVEngine, OptionMM, _OptionGroupRisk
 from optisim.tests import test_option_delta
@@ -96,3 +99,15 @@ def test_competition_stock_mark_uses_recognized_fair_with_crossed_raw_book():
     ctx.option_reference = lambda _: 70
     row = marker.valuation.mark(PUT, ctx)
     assert row["spot"] == 70 and row["volatility"] == 3.0
+
+
+def test_group_replay_keeps_last_valid_delta_when_book_goes_one_sided():
+    events = dict(instruments=["ASML", PUT], ts=[], start=NOW, cutoff=NOW + 10**9,
+                  seed_orders=np.array([[1, 0, 0, 6990, 500], [2, 0, 1, 7010, 500]]),
+                  seed_ticks=np.empty((0, 6), dtype=np.int64), seed_book_times=[NOW, -1])
+    ex = RoundExchange(events, 5)
+    ex._now = NOW
+    last = ex._delta_unit(1)
+    assert -.5 < last < 0
+    ex.book.update(2, 0)
+    assert ex._delta_unit(1) == last
