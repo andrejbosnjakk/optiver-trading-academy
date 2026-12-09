@@ -39,6 +39,25 @@ def taker(d, name="bot625_taker", files=("taker.csv", "detections.csv")):
                             "got_zero": g.got_zero.mean().round(3)}).to_string())
 
 
+def prepos(d):
+    """bot625_preposition (prepos.csv, one row per resting order when it ended): per stock orders, share that
+    filled, lots, edge and 2 s markout vs the non-625 fair, how they ended."""
+    t = read(d, "prepos.csv")
+    if t is None or not len(t):
+        return
+    mins = max((t.time_ns.max() - t.time_ns.min()) / 6e10, 1e-9)
+    g = t.groupby("stock")
+    print(f"\nbot625_preposition ({mins:.1f} min, X {sorted(t.X.unique())}):")
+    out = pd.DataFrame({"orders": g.size(), "fill_rate": g.filled.apply(lambda x: (x > 0).mean()).round(3),
+                        "lots": g.filled.sum(), "placed_lots": g["size"].sum(), "edge": g.edge.sum().round(1),
+                        "edge_per_lot": (g.edge.sum() / g.filled.sum()).round(4), "markout": g.markout.sum().round(1),
+                        "event_to_place_ms_p50": g.event_ms.median()})
+    out.loc["all"] = [len(t), round((t.filled > 0).mean(), 3), t.filled.sum(), t["size"].sum(), round(t.edge.sum(), 1),
+                      round(t.edge.sum() / max(t.filled.sum(), 1), 4), round(t.markout.sum(), 1), t.event_ms.median()]
+    print(out.to_string())
+    print("  ended:", t.end.value_counts().to_dict())
+
+
 def ioc_latency(d):
     """625 IOC reaction path (ioc_latency.csv, wall ns on our box; the exchange's clock may be offset by a
     constant): exchange book -> our receive -> pass start -> detection -> send call -> reply, budget wait."""
@@ -152,6 +171,7 @@ def main(argv=None):
 
     taker(d)
     taker(d, "fut_bot_taker", ("fut_taker.csv", "fut_detections.csv"))
+    prepos(d)
     ioc_latency(d)
     offsets(d, a.jump, a.jump_window_min, a.news_window_s)
 

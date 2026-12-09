@@ -1171,6 +1171,8 @@ class Bot625Taker(Module):
     LOG_TAKER, LOG_DETECTIONS = "taker.csv", "detections.csv"
     fast_sent = {}                   # bot order ids the network-thread fast path sent for (guard.FastPath.sent_oids)
     fill_rate = 0.9                  # EWMA share of IOCs that fill (replay/live: ~0.9 for the 625 taker)
+    on_new = None                    # callback(stock, side, price) for each new bot order (bot625_preposition)
+    min_x = {}                       # stock -> floor on X (prepos: the taker only takes residuals >= 0.10)
 
     def _bot_order(self, s, volume):
         """A new order of one of the bots this taker picks off (the 625-lot bot)."""
@@ -1298,6 +1300,8 @@ class Bot625Taker(Module):
                     exch = (stamp - _EPOCH) // _US * 1000 if stamp is not None else None
                     self.track[o.order_id] = dict(stock=s, side=o.side, price=o.price, rem=o.volume, exch=exch,
                                                   seen=wall, sent=False)
+                    if self.on_new is not None:        # bot625_preposition
+                        self.on_new(s, o.side, o.price)
                     self.recent_new[(s, o.side, round(o.price, 6))] = (exch, wall)
                 continue
             t = self.track.get(o.order_id)
@@ -1328,7 +1332,7 @@ class Bot625Taker(Module):
             if fs is None:
                 continue
             f, fs = fs
-            x, tick = self.x[s], ctx.tick(s)
+            x, tick = max(self.x[s], self.min_x.get(s, 0.0)), ctx.tick(s)
             if t["side"] == "ask":          # resting 625 ask below fair: buy it
                 side, ok = "bid", p <= round_to_tick(fs - x, tick, False) + 1e-9
             else:
@@ -1374,7 +1378,7 @@ class Bot625Taker(Module):
             in_group = ctx.in_group(s)
             d = ctx.gdelta(s) if in_group else ctx.pos.get(s, 0)
             fs = f - self.skew * d
-            x, t = self.x[s], ctx.tick(s)
+            x, t = max(self.x[s], self.min_x.get(s, 0.0)), ctx.tick(s)
             book = ctx.books.get(s)
             if book is None:
                 continue
@@ -1465,6 +1469,89 @@ class Bot625Taker(Module):
             recs = self.epoch_recs.pop((s, k), [])
             if self.bandits:
                 self.bandits[s].update(arm, sum(r.get("edge", 0.0) + r.get("markout", 0.0) for r in recs))
+
+
+class Preposition:
+    """bot625_preposition (engine prepos=true): rest one limit order per stock where the 625 bot's next sweep will
+    land. Each 1.3 s cycle the 625 bot sends a bid and, ~60 ms later, an ask; exactly one of them is >= 0.05
+    through the non-625 fair in ~90% of cycles, and that side alternates cycle to cycle (~92%, comp4; sweep2.py:
+    its sweep fills ~520-625 lots, mostly other traders' resting 190s at 0.07-0.09 from fair). After a through-
+    fair 625 order on side S, the next one is on the other side and sells into bids (S = bid) / buys from asks:
+    so we rest on S at fair -/+ x, sized to the room to the far limit (the engine's capacity: position + every
+    working order, the taker's trial / pair / per_underlying room, the hedged exposure). Kept until filled, until
+    the prediction flips (then deleted and replaced on the other side), or replaced when fair moves > cancel
+    against it. Sends rank after the taker's IOCs and before quote updates. Book fallback (no order feed): a
+    level >= trigger through fair is taken as a 625 order. Log: prepos.csv, one row per order when it ends."""
+    name = "bot625_preposition"
+    STOCKS = ("MU", "PLTR", "RDDT", "SNDK", "UBER", "NVDA")
+
+    def __init__(self, x=0.07, stocks=None, cancel=0.03, trigger=0.05, min_size=10, max_wait_ms=1000.0,
+                 markout_s=2.0):
+        self.x, self.cancel, self.trigger, self.min_size = float(x), float(cancel), float(trigger), int(min_size)
+        self.stocks = tuple(stocks.split(",")) if isinstance(stocks, str) else tuple(stocks or self.STOCKS)
+        self.max_wait_ns, self.markout_ns = int(max_wait_ms * 1e6), int(markout_s * 1e9)
+        self.pred = {}            # stock -> (our side, event ns, placed for it)
+        self.cur = {}             # stock -> record of our working order
+        self.book_seen = {}       # stock -> (side, price, ns) of the last book-fallback event
+        self.pending = deque()    # ended records waiting for their markout
+        self.csv = None
+
+    def setup(self, defs):
+        self.stocks = tuple(s for s in self.stocks if s in defs)
+
+    def open_log(self, log_dir):
+        import csv
+        import os
+        path = os.path.join(log_dir, "prepos.csv")
+        new = not os.path.exists(path)
+        self.csv = csv.writer(open(path, "a", newline="", buffering=1))
+        if new:
+            self.csv.writerow(["time_ns", "stock", "side", "X", "price", "size", "fair", "event_ms", "filled",
+                               "avg_px", "edge", "markout", "end", "life_ms"])
+
+    def on_625(self, s, side, price, fair, now):
+        """A new 625 order (order feed or book fallback): through fair by >= trigger -> predict the next side."""
+        if s not in self.stocks or fair is None:
+            return
+        through = (price - fair) if side == "bid" else (fair - price)
+        if through >= self.trigger - 1e-9:
+            self.pred[s] = (side, now, False)
+
+    def book_events(self, ctx):
+        for s in self.stocks:
+            f, book = ctx.fv_bots(s), ctx.books.get(s)
+            if f is None or book is None:
+                continue
+            for side, lv in (("bid", book.bids), ("ask", book.asks)):
+                if lv and ((lv[0].price - f) if side == "bid" else (f - lv[0].price)) >= self.trigger - 1e-9:
+                    last = self.book_seen.get(s)
+                    if last is None or last[:2] != (side, lv[0].price) or ctx.now - last[2] > 500_000_000:
+                        self.book_seen[s] = (side, lv[0].price, ctx.now)
+                        self.on_625(s, side, lv[0].price, f, ctx.now)
+
+    def on_fill(self, oid, q, price, now):
+        for r in self.cur.values():
+            if r["oid"] == oid:
+                r["filled"] += abs(q)
+                r["notional"] += abs(q) * price
+
+    def end(self, s, why, now):
+        r = self.cur.pop(s)
+        r["end"], r["end_ns"] = why, now
+        self.pending.append(r)
+
+    def slow(self, now, ctx):
+        while self.pending and now >= self.pending[0]["end_ns"] + self.markout_ns:
+            r = self.pending.popleft()
+            q, f2 = r["filled"], ctx.fv_bots(r["stock"])
+            sg = 1 if r["side"] == "bid" else -1
+            avg = r["notional"] / q if q else None
+            edge = sg * (r["fair"] - avg) * q if q else 0.0
+            mark = sg * (f2 - r["fair"]) * q if q and f2 is not None else 0.0
+            if self.csv is not None:
+                self.csv.writerow([r["t"], r["stock"], r["side"], self.x, r["price"], r["size"], round(r["fair"], 4),
+                                   round((r["t"] - r["event"]) / 1e6, 1), q, None if avg is None else round(avg, 4),
+                                   round(edge, 4), round(mark, 4), r["end"], round((r["end_ns"] - r["t"]) / 1e6, 1)])
 
 
 class FutBotTaker(Bot625Taker):
@@ -2318,7 +2405,8 @@ class FVEngine:
                  value_options=False, option_volatility=3.0, prioritize_actions=False, quote_action_reserve=0,
                  taker_strict=False, fut_requote_ticks=None, taker_pair_cap=None, taker_pair_rank=False,
                  mid_pass_taker=False, taker_order_feed=False, group_risk=False, fut_taker_duals=False,
-                 fut_taker_etf=False, select_tiers=False, requote_delete_all=False):
+                 fut_taker_etf=False, select_tiers=False, requote_delete_all=False, prepos=False, prepos_x=0.07,
+                 prepos_stocks=None, prepos_cancel=0.03, prepos_trigger=0.05, prepos_taker_min_x=0.10):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -2491,6 +2579,12 @@ class FVEngine:
         self.taker_request_reserve = taker_request_reserve
         self.taker_rank_value = taker_rank_value
         self.select_tiers, self.requote_delete_all = bool(select_tiers), bool(requote_delete_all)
+        # prepos: bot625_preposition (Preposition) resting orders ahead of the 625 bot's next sweep; the 625 taker
+        # then takes only residuals >= prepos_taker_min_x from fair in those stocks
+        if type(prepos) is not bool:
+            raise ValueError("prepos must be true or false")
+        self.prepos = Preposition(prepos_x, prepos_stocks, prepos_cancel, prepos_trigger) if prepos else None
+        self.prepos_taker_min_x = float(prepos_taker_min_x)
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         self._index_deltas = {}
         self._fast, self._fast_fills = None, {}   # live --fast-path: guard.FastPath, fills of its undrained IOCs
@@ -2656,6 +2750,20 @@ class FVEngine:
             if risk_stocks and not hasattr(exchange, "taker_execution_snapshot") and not hasattr(exchange, "sim_time_ns"):
                 raise ValueError("guarded taker limits require an execution snapshot")
         self._slow_mods = [m for m in self.modules if hasattr(m, "slow")]
+        if self.prepos is not None:
+            taker = self._mods.get(Bot625Taker.name)
+            self.prepos.setup(self.defs)
+            if taker is None or not set(self.prepos.stocks) <= set(taker.stocks):
+                raise ValueError("prepos needs bot625_taker on every preposition stock (its 625 feed, fair, room)")
+            pp = self.prepos
+            taker.on_new = lambda s, side, px: pp.on_625(s, side, px, self.fair.bots_fair(s), now_ns(self._ex))
+            taker.min_x = {s: self.prepos_taker_min_x for s in pp.stocks}
+            self._mods[pp.name] = pp
+            self._slow_mods.append(pp)
+            if self.log_dir:
+                import os
+                os.makedirs(self.log_dir, exist_ok=True)
+                pp.open_log(self.log_dir)
         if mm:
             self.ctl = FloorControl(self, mm, bandit=self.bandit, fixed_level=self.fixed_level,
                                     epoch_s=self.epoch_s, half_life=self.bandit_hl, log_dir=self.log_dir)
@@ -3009,6 +3117,10 @@ class FVEngine:
         self._quote_px.clear()
         self._quote_left.clear()
         self._inflight.clear()
+        if self.prepos is not None:
+            self.prepos.pred.clear()
+            for s in list(self.prepos.cur):
+                self.prepos.end(s, "reconnect", now_ns(exchange))
         self._hold.clear()
         self._pc = None
         if self.fair.bb is not None:             # a fresh client: no book diff across the gap (cold start)
@@ -3245,6 +3357,8 @@ class FVEngine:
         self._takes(exchange, ctx, [o for o in opps if o.kind == "take"])
         if self._timing is not None:
             self._lap("takes")
+        if self.prepos is not None:      # after the IOCs, before quote updates
+            self._preposition(exchange, ctx)
         quote_ctx = ctx
         if self.prioritize_actions:
             if self._used(now_ns(exchange)) != used:
@@ -3276,6 +3390,79 @@ class FVEngine:
         if self._timing is not None:
             self._lap("slow")
             self._timing["@pass_total"].append(time.perf_counter_ns() - self._pass_t0)
+
+    # ---- bot625_preposition ----
+    def _prepos_room(self, ctx, s, side):
+        """Lots a preposition order may rest: the same authority as the taker's IOCs (position + every working
+        order within the limit, the taker's trial / pair / per_underlying room, the hedged exposure)."""
+        self._taker_risk_snapshot = None
+        r = int(max(0, min(self._capacity(s, side), ctx.taker_room(s, side))))
+        return self._exposure().room(s, side, r) if r else 0
+
+    def _preposition(self, exchange, ctx):
+        pp, st = self.prepos, self.stats[Preposition.name]
+        if not self._mods[Bot625Taker.name].order_feed or ctx.order_events is None:
+            pp.book_events(ctx)
+        now = now_ns(exchange)
+        batch, inserts = None, []
+        for s in pp.stocks:
+            r = pp.cur.get(s)
+            if r is not None and r["oid"] not in exchange.get_outstanding_orders(s):
+                pp.end(s, "filled" if r["filled"] >= r["size"] else "gone", now)
+                r = None
+            pred = pp.pred.get(s)
+            f = ctx.fv_bots(s)
+            if pred is None or f is None:
+                continue
+            side, t_ev, placed = pred
+            why = None
+            if r is not None:
+                moved = (r["fair"] - f) if r["side"] == "bid" else (f - r["fair"])
+                if r["side"] == side and moved <= pp.cancel + 1e-9:
+                    continue                     # keep it; a partial fill keeps the rest
+                why = "next625" if r["side"] != side else "fair_move"
+            elif placed or now - t_ev > pp.max_wait_ns:
+                continue
+            if self._used(now) + 1 + (r is not None) > self.budget:
+                st["budget_skips"] += 1
+                continue
+            if batch is None:
+                batch = self._batch(exchange)
+            if r is not None:
+                self._sent.append(now)
+                batch.delete(s, order_id=r["oid"])
+                pp.end(s, why, now)
+                st["deletes_" + why] += 1
+            t = ctx.tick(s)
+            px = round_to_tick(f - pp.x, t, False) if side == "bid" else round_to_tick(f + pp.x, t, True)
+            size = self._prepos_room(ctx, s, side)
+            if size < pp.min_size:
+                st["room_skips"] += 1
+                continue
+            if self._own_cross(exchange, s, side, px):
+                st["self_trade_skips"] += 1
+                continue
+            self._exposure().reserve(s, side, size)
+            self._sent.append(now)
+            self._pc = None
+            pp.pred[s] = (side, t_ev, True)
+            inserts.append((s, side, px, size, f, t_ev, batch.insert(s, price=px, volume=size, side=side,
+                                                                      order_type="limit")))
+        if batch is None:
+            return
+        batch.flush()
+        self._pc = None
+        self._taker_risk_snapshot = None
+        for s, side, px, size, f, t_ev, p in inserts:
+            res = p.result()
+            if not res.success:
+                st["refused"] += 1
+                continue
+            st["placed"] += 1
+            st["placed_lots"] += size
+            self._take_plans[res.order_id] = (Preposition.name, [], None)
+            pp.cur[s] = dict(oid=res.order_id, stock=s, side=side, price=px, size=size, fair=f, t=now, event=t_ev,
+                             filled=0, notional=0.0)
 
     # ---- the network-thread fast path (guard.FastPath, live --fast-path) ----
     def _fast_room(self, ctx, module, s, side, risk):

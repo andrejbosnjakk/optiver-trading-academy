@@ -22,16 +22,16 @@ from types import SimpleNamespace
 
 ROOT = Path(os.environ.get("C4_ROOT", Path(__file__).resolve().parent))   # run from runs/latest_20261206
 SRC = Path(os.environ.get("C4_SRC", ROOT / "live16-integration"))
-DATA = ROOT.parent.parent / "comp4"
-OUT = ROOT / "comp4_replay"
+DATA = Path(os.environ.get("C4_DATA", ROOT.parent.parent / "comp4"))     # comp3: 5 Dec 08:40-20:40 UTC
+OUT = ROOT / os.environ.get("C4_OUT", "comp4_replay")
 sys.path[:0] = [str(SRC), str(SRC / "optisim/live"), str(SRC / "optisim/strategies")]
 NS = 1_000_000_000
 TICK_NS = 10_000_000
-SLICES = tuple(f"2026-12-08 {h:02d}:15" for h in range(9, 21))       # 12 slices, one per hour
+SLICES = tuple(f"{os.environ.get('C4_DAY', '2026-12-08')} {h:02d}:15" for h in range(9, 21))       # 12 slices, one per hour
 
 
 def live21a_args():
-    text = (SRC / "optisim/live/launch/loop.sh").read_text().replace("\r\n", "\n")
+    text = Path(os.environ.get("C4_LOOP", SRC / "optisim/live/launch/loop.sh")).read_text().replace("\r\n", "\n")
     cmd = text.split("python -u live_runner.py ", 1)[1].split(" &\n", 1)[0].replace("\\\n", " ")
     cmd = cmd.replace('"$RATE"', "22").replace("$(( MIN * 60 ))", "600").split(' --end-at "$END"')[0]
     return shlex.split(cmd)
@@ -78,6 +78,8 @@ VARIANTS.update({
     "L22RFT": VARIANTS["L22RF"] + ("select_tiers=true",), "L22RFD": VARIANTS["L22RF"] + ("requote_delete_all=true",),
     "L22RFTD": VARIANTS["L22RF"] + ("select_tiers=true", "requote_delete_all=true"),
 })
+VARIANTS.update({f"OP{x}": O + ("prepos=true", f"prepos_x=0.0{x}") for x in (6, 7, 8)})   # bot625_preposition
+VARIANTS.update({f"OP{x}T": VARIANTS[f"OP{x}"] + ("prepos_taker_min_x=0",) for x in (6, 7, 8)})   # taker levels unchanged
 
 
 def peak(times, span):
@@ -135,6 +137,7 @@ def run_one(variant, start_text, base_ex, latency):
             return [r for r in csv.DictReader(f) if int(r["time_ns"]) < end]
 
     taker = rows("taker")
+    prepos = rows("prepos")
     fut_taker = rows("fut_taker")
     sent_src = Counter(r["src"] for r in rows("detections") if r["outcome"].startswith("sent"))
     outcomes = Counter("sent" if r["outcome"].startswith("sent") else "refused" if r["outcome"].startswith("refused")
@@ -168,6 +171,12 @@ def run_one(variant, start_text, base_ex, latency):
         hedged_cuts_by=getattr(ex, "hedged_cuts_by", None),
         group_notices=dict(getattr(ex, "option_group_notices", {})), group_cut_cost=round(getattr(ex, "option_group_cost", 0.0), 1),
         group_peaks={k: round(v, 1) for k, v in getattr(ex, "option_group_peaks", {}).items()},
+        prepos_orders=len(prepos), prepos_filled_orders=sum(1 for r in prepos if int(r["filled"]) > 0),
+        prepos_lots=sum(int(r["filled"]) for r in prepos), prepos_placed_lots=sum(int(r["size"]) for r in prepos),
+        prepos_edge=round(sum(float(r["edge"]) for r in prepos), 1),
+        prepos_markout=round(sum(float(r["markout"]) for r in prepos), 1),
+        prepos_ends=dict(Counter(r["end"] for r in prepos)),
+        prepos_stats={k: v for k, v in stats.get("bot625_preposition", {}).items()},
         fut_mm_fills=int(fut.get("fills", 0)), option_edge=round(sum(stats.get(k, {}).get("edge_lots", 0.0)
                                                                     for k in ("option_mm", "option_take")), 1), violations=dict(ex.violations), stop=guard.kill_reason,
     )
@@ -295,10 +304,23 @@ def main_report(variants, latency):
             df[k + "_h"] = df[k] * 6
     if "taker_edge" in df:
         df["taker_edge_h"] = df.taker_edge * 6
+    df["rps"] = df.requests / 600
+    df["notices"] = df.violations.map(lambda d: sum((d or {}).values()) if isinstance(d, dict) else 0)
+    if "prepos_orders" in df:
+        df["prepos_orders_h"] = df.prepos_orders * 6
+        df["prepos_fills_h"] = df.prepos_filled_orders * 6
+        df["prepos_lots_h"] = df.prepos_lots * 6
+        df["prepos_edge_lot"] = df.prepos_edge / df.prepos_lots.where(df.prepos_lots > 0)
+        df["prepos_mark_lot"] = df.prepos_markout / df.prepos_lots.where(df.prepos_lots > 0)
+        df["prepos_fill_rate"] = df.prepos_filled_orders / df.prepos_orders.where(df.prepos_orders > 0)
+        df["prepos_edge_h"] = df.prepos_edge * 6
+        df["prepos_markout_h"] = df.prepos_markout * 6
     if "group_notices" in df:
         df["asml_notices"] = df.group_notices.map(lambda d: (d or {}).get("ASML", 0))
         df["hedge_cost_h"] = df.hedge_cost * 6
-    cols = ["pnl", "taker_edge_h", "taker_got_zero", "fut_taker_edge_h", "fut_taker_markout_h", "fut_taker_got_zero",
+    cols = ["pnl", "prepos_orders_h", "prepos_fills_h", "prepos_lots_h", "prepos_fill_rate", "prepos_edge_lot",
+            "prepos_mark_lot", "prepos_edge_h", "prepos_markout_h", "rps", "peak_1s", "peak_250ms", "notices",
+            "taker_edge_h", "taker_got_zero", "fut_taker_edge_h", "fut_taker_markout_h", "fut_taker_got_zero",
             "rps_hedge", "rps_ioc", "rps_quote", "delete_orders", "asml_notices", "group_cut_cost", "hedge_cost_h", "fut_mm_fills", "option_edge", "taker_lots_min", "taker_edge", "det_sent", "det_budget", "det_group", "det_cooldown",
             "det_limit", "fut_mm_net", "fut_mm_edge", "hedge_cost", "idx_mm_edge", "requests", "quote_requests",
             "hedged_cuts", "hedged_cost"]
@@ -308,13 +330,12 @@ def main_report(variants, latency):
     print(f"{len(common)} common slices, latency {latency} ms; means per 10-min slice (det_* per minute)")
     mean = df.groupby("variant")[cols].mean().reindex(variants).round(1)
     print(mean.T.to_string())
-    if "base" in variants:
-        b = df[df.variant == "base"].set_index("slice").pnl
-        print("\npnl delta vs base per slice: mean / min / wins")
-        for v in variants:
-            if v != "base":
-                d = df[df.variant == v].set_index("slice").pnl - b
-                print(f"  {v:6s} {d.mean():9.1f} {d.min():9.1f} {int((d > 0).sum())}/{len(d)}")
+    if len(variants) > 1:
+        b = df[df.variant == variants[0]].set_index("slice").pnl
+        print(f"\npnl delta vs {variants[0]} per slice: mean / min / wins")
+        for v in variants[1:]:
+            d = df[df.variant == v].set_index("slice").pnl - b
+            print(f"  {v:6s} {d.mean():9.1f} {d.min():9.1f} {int((d > 0).sum())}/{len(d)}")
     print("\nworst slice pnl:", df.groupby("variant").pnl.min().reindex(variants).round(0).to_dict())
 
 
