@@ -30,6 +30,21 @@ Add these parameters to the existing runner command for an opt-in trial from the
 --param option_quote=true --param option_scores=optisim/experiments/options_comp4/final_option_scores.json --param option_cap=200 --param option_min_score=0.50
 ```
 
+Choose the passive contracts with the score file.
+
+| Preset | Score file | ASML March contracts |
+|---|---|---|
+| Four contracts | [final_option_scores.json](final_option_scores.json) | 50P, 75P, 100P, 100C |
+| Two puts | [two_put_option_scores.json](two_put_option_scores.json) | 50P, 75P |
+
+For the two-put preset, set the same argument to the path below.
+
+```bash
+--param option_scores=optisim/experiments/options_comp4/two_put_option_scores.json
+```
+
+On the same three ten-minute holdouts, the two-put preset gained 629 P&L at 5 ms and 438 at 25 ms versus four contracts. It used 566 versus 979 maker requests at 5 ms and 484 versus 816 at 25 ms. Each preset won at least one round at both latencies.
+
 Omit `option_floor` for the seeded bandit, or use `--param option_floor=0.10` to fix the floor. `--param option_quote=false` disables the maker while preserving any separately enabled option taker. Keep the existing 22/s shared limit and the 2/s option request allowance.
 
 The engine wiring for request scoring and group exposure is in its own commit. The live guard and launch scripts are from the upstream integration branch. The book snapshots are too short to independently verify the late-window reconstruction against a second data source.
