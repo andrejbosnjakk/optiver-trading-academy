@@ -57,6 +57,7 @@ class OptionValuation:
         if not math.isfinite(volatility) or volatility <= 0:
             raise ValueError("option volatility must be finite and positive")
         self.volatility = volatility
+        self.competition = False
         self.default_rate = default_rate
         futures = {}
         for iid, d in sorted(defs.items()):
@@ -80,6 +81,9 @@ class OptionValuation:
         rate = self.default_rate if d.interest_rate is None else d.interest_rate
         vol = getattr(d, "index_volatility", None)
         vol = self.volatility if vol is None else vol
+        if self.competition:
+            rate = 0.03
+            vol = 1.5 if _name(d.instrument_type) == "INDEX_OPTION" else 3.0
         bid, ask = ctx.best(iid, "bid", True), ctx.best(iid, "ask", True)
         row = dict(timestamp_ns=ctx.now, instrument=iid, underlying=d.base_instrument_id or d.index_id,
                    expiry=d.expiry, strike=d.strike, kind=kind, rate=rate, volatility=vol,
@@ -105,7 +109,12 @@ class OptionValuation:
                 if _name(h.instrument_type) == "INDEX_FUTURE":
                     carry = self.default_rate if h.interest_rate is None else h.interest_rate
                     discount = math.exp(-carry * ctx.tau(source))
-                spot = (b[0] + a[0]) / 2 * discount
+                reference_price = (b[0] + a[0]) / 2
+                if self.competition:
+                    reference_price = ctx.option_reference(source)
+                    if reference_price is None or not math.isfinite(reference_price) or reference_price <= 0:
+                        continue
+                spot = reference_price * discount
                 row.update(reference=source, spot=spot)
                 g = option_value(spot, d.strike, tau, rate, vol, kind)
             except (TypeError, ValueError, OverflowError) as exc:

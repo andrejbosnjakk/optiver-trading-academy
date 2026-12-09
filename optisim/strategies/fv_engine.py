@@ -1421,6 +1421,65 @@ def _delta_changes(exposure, targets, band):
             yield ref, target - previous
 
 
+class _OptionGroupRisk:
+    """Worst-case group delta and gross option inventory if working orders fill independently."""
+
+    def __init__(self, weights, positions, orders, owed, cap):
+        self.weights = weights
+        self.positions = positions
+        self.cap = cap
+        self.working = defaultdict(int, orders)
+        self.bounds = defaultdict(lambda: [0.0, 0.0])
+        self.unknown = set()
+        self.gross = defaultdict(int)
+        for inst, (group, weight, option) in weights.items():
+            pos = positions.get(inst, 0)
+            bid, ask = self.working[inst, "bid"], self.working[inst, "ask"]
+            if option:
+                self.gross[group] += max(abs(pos + bid), abs(pos - ask))
+            if weight is None:
+                if pos or bid or ask:
+                    self.unknown.add(group)
+                continue
+            low, high = self.bounds[group]
+            debt = owed.get(inst, 0.0) if not option else 0.0
+            self.bounds[group] = [low + pos * weight + min(0, bid * weight) + min(0, -ask * weight)
+                                 + min(0, debt * weight),
+                                  high + pos * weight + max(0, bid * weight) + max(0, -ask * weight)
+                                  + max(0, debt * weight)]
+
+    def room(self, inst, side, size, existing=0):
+        group, weight, option = self.weights[inst]
+        if weight is None or group in self.unknown:
+            return 0
+        sign = 1 if side == "bid" else -1
+        direction = sign * weight
+        if direction:
+            low, high = self.bounds[group]
+            used = (high if direction > 0 else -low) - existing * abs(weight)
+            size = min(size, math.floor((90 - used + 1e-9) / abs(weight)))
+        if option:
+            pos = self.positions.get(inst, 0)
+            bid, ask = self.working[inst, "bid"], self.working[inst, "ask"]
+            worst = max(abs(pos + bid), abs(pos - ask))
+            room = self.cap - (self.gross[group] - worst)
+            size = min(size, room - sign * pos - self.working[inst, side] + existing)
+        return max(0, size)
+
+    def reserve(self, inst, side, lots):
+        group, weight, option = self.weights[inst]
+        sign = 1 if side == "bid" else -1
+        if option:
+            p = self.positions.get(inst, 0)
+            before = max(abs(p + self.working[inst, "bid"]), abs(p - self.working[inst, "ask"]))
+        self.working[inst, side] += lots
+        if option:
+            after = max(abs(p + self.working[inst, "bid"]), abs(p - self.working[inst, "ask"]))
+            self.gross[group] += after - before
+        if weight:
+            self.bounds[group][int(sign * weight > 0)] += sign * weight * lots
+
+
 class OptionMM(_OptionStrategy):
     """Two-sided option quotes managed by the common allocator."""
     name = "option_mm"
@@ -1443,6 +1502,7 @@ class OptionMM(_OptionStrategy):
             self.sweep_window = round(start * 1e6), round(end * 1e6)
             if self.sweep_window[0] >= self.sweep_window[1]:
                 raise ValueError("sweep window is below clock resolution")
+        self.final = False
         self.sweep_signals = 0
         self.sweep_quote_passes = 0
         self.reset_sweeps()
@@ -1464,6 +1524,140 @@ class OptionMM(_OptionStrategy):
             for chain in chains.values():
                 names = [iid for _, _, iid in sorted(chain)]
                 self.sweep_next.update(zip(names, names[1:]))
+
+    FINAL_FLOORS = (0.10, 0.15, 0.20)
+
+    def configure_final(self, scores, floor, cap, minimum):
+        import json
+        with open(scores, encoding="utf-8-sig") as file:
+            priors = json.load(file)
+        if not isinstance(priors, dict) or not priors:
+            raise ValueError("option_scores must map instrument identifiers to three quote scores")
+        if any(not isinstance(arms, list) or len(arms) != 3 or not all(
+                type(score) in (float, int) and math.isfinite(score) for score in arms)
+               for arms in priors.values()):
+            raise ValueError("option_scores requires three finite scores per instrument")
+        if floor is not None and floor not in self.FINAL_FLOORS:
+            raise ValueError("option_floor must be 0.10, 0.15 or 0.20")
+        if type(cap) is not int or cap < 1 or not math.isfinite(minimum) or minimum < 0:
+            raise ValueError("invalid option_cap or option_min_score")
+        if self.underlying or self.sweep_window is not None:
+            raise ValueError("final option quoting selects contracts from the score file")
+        self.final = True
+        self.size = 50
+        self.cap, self.minimum_score = cap, minimum
+        self.fixed_arm = self.FINAL_FLOORS.index(floor) if floor is not None else None
+        self.scores = {iid: list(arms) for iid, arms in priors.items()}
+        self.arms = {}
+        self.bandits = {}
+        for iid, scores in self.scores.items():
+            start = max(range(3), key=scores.__getitem__) if self.fixed_arm is None else self.fixed_arm
+            self.arms[iid] = start
+            bandit = FloorBandit(self.FINAL_FLOORS, start=start, half_life=6, seed=sum(map(ord, iid)))
+            for arm, prior in enumerate(scores):
+                bandit.n[arm], bandit.s[arm], bandit.ss[arm] = 4, 4 * prior, 4 * prior**2
+            self.bandits[iid] = bandit
+        self._quote_anchor = {}
+        self._quote_fills = {}
+        self._arm_requests = defaultdict(int)
+        self._arm_edge = defaultdict(float)
+        self._next_epoch = None
+        self.cap_checks = 0
+        self.cap_bound = 0
+        self.risk_bound = 0
+        self.futures_offset = {}
+
+    def reference(self, ctx, iid, fair):
+        if _type(ctx.defs[iid]) == "STOCK":
+            return fair.bots_fair(iid)
+        if fair.maker_mid(iid) is not None:
+            return fair(iid, ctx, quote=True)
+        # The price-only live feed has no recognized maker order IDs for futures.
+        # Estimate the same slow offset with their two-sided external book.
+        mid, base = ctx.mid(iid, True), fair(iid, ctx)
+        if mid is None or base is None or fair.offset_hl is None:
+            return mid
+        previous, stamp = self.futures_offset.get(iid, (mid - base, ctx.now))
+        alpha = (1 - 0.5 ** ((ctx.now - stamp) / 1e9 / fair.offset_hl)
+                 if fair.offset_hl > 0 else 1.0)
+        offset = previous + alpha * (mid - base - previous)
+        self.futures_offset[iid] = offset, ctx.now
+        return base + offset
+
+    def request_score(self, iid):
+        return self.scores[iid][self.arms[iid]] if iid in self.scores else 0.0
+
+    def count_requests(self, iid, count):
+        if iid in self.arms and count:
+            self._arm_requests[iid, self.arms[iid]] += count
+
+    def quote_live(self, oid, opportunity):
+        key = opportunity.instrument, opportunity.side
+        self._quote_anchor[key] = (oid, opportunity.option_fair)
+        self._quote_fills[oid] = (opportunity.instrument, self.arms[opportunity.instrument],
+                                  opportunity.option_fair)
+
+    def count_fill(self, oid, quantity, price, mark):
+        if oid in self._quote_fills:
+            iid, arm, placed_fair = self._quote_fills[oid]
+            self._arm_edge[iid, arm] += ((placed_fair if mark is None else mark) - price) * quantity
+
+    def _roll_final_epoch(self, now):
+        if self._next_epoch is None:
+            self._next_epoch = now + 30_000_000_000
+        if now < self._next_epoch:
+            return
+        self._next_epoch = now + 30_000_000_000
+        for (iid, arm), requests in self._arm_requests.items():
+            reward = self._arm_edge.pop((iid, arm), 0.0) / requests
+            old = self.scores[iid][arm]
+            self.scores[iid][arm] = old + (1 - 0.5 ** (requests / 20)) * (reward - old)
+            self.bandits[iid].update(arm, reward)
+        self._arm_requests.clear()
+        if self.fixed_arm is None:
+            for iid, policy in self.bandits.items():
+                viable = [i for i, score in enumerate(self.scores[iid]) if score > self.minimum_score]
+                if viable:
+                    arm = policy.choose()
+                    self.arms[iid] = arm if arm in viable else max(viable, key=self.scores[iid].__getitem__)
+
+    def _final_opportunities(self, ctx):
+        self._roll_final_epoch(ctx.now)
+        out = []
+        for iid, row in self.valuation.snapshot(ctx).items():
+            score = self.request_score(iid)
+            ref, fair = row["reference"], row["fair"]
+            if score <= self.minimum_score or fair is None or row["tau"] <= 0 or ctx.defs[iid].paused:
+                continue
+            if not self._fresh(ctx, ref):
+                continue
+            floor, tick = self.FINAL_FLOORS[self.arms[iid]], ctx.tick(iid)
+            pos = ctx.pos.get(iid, 0)
+            bounds = getattr(ctx.defs[iid], "price_limit", None)
+            for side, sign, opposite in (("bid", 1, "ask"), ("ask", -1, "bid")):
+                competitor = ctx.best(iid, side, True)
+                contra = ctx.best(iid, opposite)
+                limit = sign * fair - floor
+                if competitor:
+                    limit = min(limit, sign * competitor[0] + tick)
+                if contra:
+                    limit = min(limit, sign * contra[0] - tick)
+                price = round_to_tick(sign * limit, tick, sign < 0)
+                anchor = self._quote_anchor.get((iid, side))
+                old = ctx.orders.get(iid, {}).get(anchor[0]) if anchor else None
+                if (old and sign * (fair - old.price) >= floor - 1e-9
+                        and (not contra or sign * (contra[0] - old.price) > 1e-9)
+                        and (bounds is None or bounds.min <= old.price <= bounds.max)
+                        and abs(anchor[1] - fair) < tick / 2 - 1e-9
+                        and (not competitor or sign * (competitor[0] - old.price) <= 1e-9)):
+                    price = old.price
+                if price <= 0 or bounds is not None and not bounds.min <= price <= bounds.max:
+                    continue
+                size = min(-sign * pos, self.size) if sign * pos < 0 else self.size
+                o = Opp(self.name, iid, side, price, size, sign * (fair - price), kind="quote")
+                o.option_score, o.option_fair = score, fair
+                out.append(o)
+        return out
 
     def reset_sweeps(self):
         self._sweep_times = {}
@@ -1496,6 +1690,8 @@ class OptionMM(_OptionStrategy):
         return self.sweep_window is None or iid == self._sweep_target(now)
 
     def opportunities(self, ctx):
+        if self.final:
+            return self._final_opportunities(ctx)
         if self.sweep_window is not None:
             self._poll_sweeps(ctx.ex, ctx.now)
             selected = self._sweep_target(ctx.now)
