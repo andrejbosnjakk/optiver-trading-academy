@@ -289,7 +289,7 @@ def main_report(variants, latency):
     for k in ("req_tier",):
         if k in df:
             for t in ("hedge", "ioc", "quote"):
-                df[f"rps_{t}"] = df[k].map(lambda d: (d or {}).get(t, 0) / 600)
+                df[f"rps_{t}"] = df[k].map(lambda d: (d if isinstance(d, dict) else {}).get(t, 0) / 600)
     for k in ("fut_taker_edge", "fut_taker_markout"):
         if k in df:
             df[k + "_h"] = df[k] * 6

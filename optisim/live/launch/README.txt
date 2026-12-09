@@ -28,6 +28,9 @@ Changes from live22:
   fitted on live22's 19 TSLA notices; every module's pre-trade check uses it.
 - A forced disconnect ("someone else logged in") reconnects and resumes instead of exiting.
 - The mid-pass 625 recheck also runs between modules.
+- In the code but off (comp4 replay on top of group risk, no clear gain): futures-bot pickoff (fut_bot_taker,
+  +2.4k edge/h but -58 / -37 PnL per slice at 5 / 25 ms), request selector (select_tiers), delete_orders
+  requotes (requote_delete_all).
 
 Changes in live22 (from live21a):
 - The 625 taker gets every request it can use (taker_strict): while a 625 detection waits for budget no quote
