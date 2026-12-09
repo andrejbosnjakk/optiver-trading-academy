@@ -10,7 +10,7 @@ if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
 fi
 TS=$(date -u +%Y%m%d_%H%M%S)
 RUN="/home/workspace/run_$TS"
-mkdir -p "$RUN" && cp "$HERE"/*.py "$HERE"/loop.sh "$RUN"/ || exit 1
+mkdir -p "$RUN" && cp "$HERE"/*.py "$HERE"/loop.sh "$HERE"/*.json "$RUN"/ || exit 1
 ln -sfn "$RUN" /home/workspace/current_run
 if command -v setsid >/dev/null; then LAUNCH="setsid"; else LAUNCH=""; fi
 nohup $LAUNCH bash "$RUN/loop.sh" "$RUN" "$MIN" "$RATE" "$TS" "$SWITCH" > "$RUN/run.out" 2>&1 < /dev/null &
