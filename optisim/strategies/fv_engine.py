@@ -1117,6 +1117,115 @@ class FutMM(_CompMM):
         return px
 
 
+class StockMM(_CompMM):
+    """stock_mm: quote the inside of the standalone stocks for the bots that cross the spread both ways.
+    bid = min(best other bid + tick, ref - floor), ask = max(best other ask - tick, ref + floor), never through
+    the other side; ref = stock fair - inv_skew * position / 95. Size = the full room on that side (the engine's
+    quote sizing: position + every working order within the limit, hedged exposure / per_underlying, the taker's
+    pair limits and band room); the 625 taker gets priority on room (_takes pulls our quote when it needs the
+    room). Floor per stock by the FloorControl bandit over BANDIT_LEVELS["STOCK"]. A quote is kept until the
+    reference moves >= 1 tick or someone is at or better than its price; volume changes are amends. At most
+    max_req_per_s requests per rolling second. Log: stock_mm.csv, one row per fill with 1 s / 5 s markouts."""
+    name = "stock_mm"
+    requote_ticks = 1.0
+    STOCKS = ("TSLA", "SAP", "UBER", "MU", "RDDT", "PLTR", "SNDK", "NVDA")
+
+    def __init__(self, stocks=None, floor=0.03, size=95, inv_skew=0.02, max_req_per_s=8):
+        super().__init__(size, 0.0, 0.0)
+        self.stocks_arg = stocks
+        self.floor0, self.inv_skew, self.max_req_per_s = floor, inv_skew, max_req_per_s
+        self.last_fair = {}
+        self.blocked = lambda inst, side: False   # engine: prepos has a live order on (inst, side)
+        self.quote_ids = set()                    # engine: our quote order ids (its _quotes values)
+        self.fills = deque()          # (t, inst, q, price, fair, floor) waiting for the 5 s markout
+        self.marks = {}               # fill index -> fair 1 s later
+        self.csv = None
+
+    def setup(self, defs):
+        st = self.STOCKS if self.stocks_arg is None else (
+            self.stocks_arg.split(",") if isinstance(self.stocks_arg, str) else self.stocks_arg)
+        self.insts = [s for s in st if s in defs]
+        self.inputs = list(self.insts)
+        self.floor = {i: self.floor0 for i in self.insts}
+
+    def open_log(self, log_dir):
+        import csv
+        import os
+        path = os.path.join(log_dir, "stock_mm.csv")
+        new = not os.path.exists(path)
+        self.csv = csv.writer(open(path, "a", newline="", buffering=1))
+        if new:
+            self.csv.writerow(["time_ns", "stock", "q", "price", "fair", "floor", "edge", "markout_1s", "markout_5s"])
+
+    def opportunities(self, ctx):
+        self._account(ctx)
+        out = []
+        for inst in self.insts:
+            fair = ctx.fv(inst)
+            if fair is None:
+                continue
+            self.last_fair[inst] = fair
+            mine = {o.side: o for oid, o in ctx.orders.get(inst, {}).items() if oid in self.quote_ids}
+            for side, sgn in (("bid", -1), ("ask", 1)):
+                if self.blocked(inst, side):
+                    continue                     # prepos rests there: no quote (an old one is withdrawn)
+                px = self._price(ctx, inst, side, fair, mine.get(side), ctx.best(inst, side, exclude_own=True))
+                if px is None:
+                    continue
+                out.append(Opp(self.name, inst, side, px, self.size, sgn * (px - fair), [], "quote",
+                               band=ctx.in_group(inst) if hasattr(ctx, "in_group") else True))
+        return out
+
+    def _price(self, ctx, inst, side, fair, cur, other):
+        t = ctx.tick(inst)
+        ref = fair - self.inv_skew * ctx.pos.get(inst, 0) / 95.0
+        fl = self.floor[inst]
+        opp = ctx.best(inst, "ask" if side == "bid" else "bid", exclude_own=True)
+        if side == "ask":
+            target = round_to_tick(ref + fl, t, True)
+            if other is not None:
+                target = max(target, round_to_tick(other[0] - t, t, True))
+            if opp is not None:
+                target = max(target, round_to_tick(opp[0] + t, t, True))     # never cross
+        else:
+            target = round_to_tick(ref - fl, t, False)
+            if other is not None:
+                target = min(target, round_to_tick(other[0] + t, t, False))
+            if opp is not None:
+                target = min(target, round_to_tick(opp[0] - t, t, False))
+        if cur is not None and abs(cur.price - target) > 1e-9:
+            ref0 = self._set_ref.get((inst, side))
+            sgn = 1 if side == "ask" else -1
+            improved_on = other is not None and sgn * (other[0] - cur.price) < 1e-9
+            crossing = opp is not None and (cur.price <= opp[0] + 1e-9 if side == "ask" else cur.price >= opp[0] - 1e-9)
+            through = (cur.price < ref + fl - 1e-9) if side == "ask" else (cur.price > ref - fl + 1e-9)
+            if (ref0 is not None and abs(ref - ref0) < self.requote_ticks * t - 1e-9 and not improved_on
+                    and not crossing and not through):
+                return cur.price
+        if cur is None or abs(cur.price - target) > 1e-9:
+            self._set_ref[(inst, side)] = ref
+        return target
+
+    def record_fill(self, now, inst, q, price):
+        f = self.last_fair.get(inst)
+        if f is not None:
+            self.fills.append([now, inst, q, price, f, self.floor.get(inst), None])
+
+    def slow(self, now, ctx):
+        for r in self.fills:
+            if r[6] is None and now >= r[0] + 1_000_000_000:
+                r[6] = self.last_fair.get(r[1])
+            elif r[6] is None:
+                break
+        while self.fills and now >= self.fills[0][0] + 5_000_000_000:
+            t, inst, q, price, f, fl, f1 = self.fills.popleft()
+            f5 = self.last_fair.get(inst)
+            if self.csv is not None:
+                self.csv.writerow([t, inst, q, price, round(f, 4), fl, round((f - price) * q, 4),
+                                   None if f1 is None else round((f1 - f) * q, 4),
+                                   None if f5 is None else round((f5 - f) * q, 4)])
+
+
 class IdxMM(_CompMM):
     """Passive competitor-relative quotes (see _CompMM) in OB5X_ETF and the OB5X futures.
     Fair from the five stocks' bot pairs: X = sum(w_i S_i) / divisor, ETF = cash + mult * X, future = X e^{r tau}.
@@ -1469,6 +1578,16 @@ class Bot625Taker(Module):
             recs = self.epoch_recs.pop((s, k), [])
             if self.bandits:
                 self.bandits[s].update(arm, sum(r.get("edge", 0.0) + r.get("markout", 0.0) for r in recs))
+
+
+class _QuoteIds:
+    """Live view of the engine's quote order ids (membership only)."""
+
+    def __init__(self, engine):
+        self.e = engine
+
+    def __contains__(self, oid):
+        return oid in self.e._quotes.values()
 
 
 class Preposition:
@@ -2142,7 +2261,7 @@ class OptionTake(_OptionStrategy):
 
 MODULES = {m.name: m for m in (DualArb, DualMM, StockFutures, EtfFutures, IndexBasket, PutCallParity, StockReversion, SmallMM,
                                FutMM, IdxMM, OptionMM, OptionTake, Bot625Taker,
-                               FutBotTaker)}
+                               FutBotTaker, StockMM)}
 
 
 def _option_observer(defs, volatility):
@@ -2155,7 +2274,8 @@ def _option_observer(defs, volatility):
 
 # Bandit floor levels per quoted instrument kind (both sides share one bandit)
 BANDIT_LEVELS = {"STOCK_FUTURE": (0.10, 0.15, 0.20, 0.25, 0.30), "DUAL": (0.04, 0.06, 0.08, 0.10),
-                 "INDEX_TRACKING_ETF": (0.03, 0.05, 0.07, 0.09), "INDEX_FUTURE": (0.10, 0.15, 0.20, 0.25)}
+                 "INDEX_TRACKING_ETF": (0.03, 0.05, 0.07, 0.09), "INDEX_FUTURE": (0.10, 0.15, 0.20, 0.25),
+                 "STOCK": (0.02, 0.03, 0.04, 0.05)}
 
 
 class FloorBandit:
@@ -2377,7 +2497,7 @@ DEFAULT_MODULES = {
 # index_basket is off: on comp2 the OB5X futures sit 0.2-0.8 from the stock-based fair for hours (the
 # makers' offset does not close within minutes), so it would keep trading the same persistent gap
 DEFAULT_ON = ("dual_arb", "stock_futures", "etf_futures", "pcp")
-MM_MODULES = ("fut_mm", "idx_mm")
+MM_MODULES = ("fut_mm", "idx_mm", "stock_mm")
 GROUP_MODULES = ("dual_arb", "dual_mm", "stock_futures", "fut_mm")   # their hedges live in the X/X_DUAL/X futures group
 
 
@@ -2587,6 +2707,7 @@ class FVEngine:
         self.prepos_taker_min_x = float(prepos_taker_min_x)
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         self._index_deltas = {}
+        self._asml_csv, self._asml_next = None, 0
         self._fast, self._fast_fills = None, {}   # live --fast-path: guard.FastPath, fills of its undrained IOCs
         if taker_arm_after_s is not None and (not math.isfinite(taker_arm_after_s) or taker_arm_after_s < 0):
             raise ValueError("taker_arm_after_s must be finite and nonnegative")
@@ -2720,6 +2841,7 @@ class FVEngine:
         needed = {"ASML"} | {b for m in mm for b in getattr(m, "bases", ()) if b in self.defs} \
             | ({INDEX, *_index_weights(self.defs)} if any(m.name == "idx_mm" for m in mm) else set())
         taker = [s for m in self.modules if type(m) is Bot625Taker for s in m.stocks]
+        needed |= {s for m in self.modules if m.name == StockMM.name for s in m.insts}
         self.fair.setup(self.defs, needed | set(taker), self.index_weights, ages=taker)
         self._mods = {m.name: m for m in self.modules}
         self._option_insts = {n for n, d in self.defs.items() if _type(d) in ("STOCK_OPTION", "INDEX_OPTION")}
@@ -2743,13 +2865,21 @@ class FVEngine:
             if risk_stocks and self.taker_position_cap is None:
                 raise ValueError("guarded taker limits require taker_position_cap")
             allowed = {"dual_arb", "stock_futures", "fut_mm", "idx_mm", "option_mm", "option_take", Bot625Taker.name,
-                       FutBotTaker.name}   # futures / duals / ETF only, never the guarded standalone stocks
+                       FutBotTaker.name, StockMM.name}   # stock_mm sizes by the taker's pair room (_queue_quotes)   # futures / duals / ETF only, never the guarded standalone stocks
             if risk_stocks and (any(m.name not in allowed for m in self.modules)
                                 or any(s in self._grp_of for s in risk_stocks)):
                 raise ValueError("guarded taker limits require standalone stocks and the supported modules")
             if risk_stocks and not hasattr(exchange, "taker_execution_snapshot") and not hasattr(exchange, "sim_time_ns"):
                 raise ValueError("guarded taker limits require an execution snapshot")
         self._slow_mods = [m for m in self.modules if hasattr(m, "slow")]
+        self._stock_mm = self._mods.get(StockMM.name)
+        self._stock_mm_insts = set(self._stock_mm.insts) if self._stock_mm else set()
+        self._stock_mm_sent = deque()
+        if self._stock_mm is not None:
+            pp = self.prepos
+            self._stock_mm.blocked = (lambda i, sd: i in pp.cur and pp.cur[i]["side"] == sd) if pp else (lambda i, sd: False)
+            self._stock_mm.quote_ids = _QuoteIds(self)
+        self._asml_next = 0
         if self.prepos is not None:
             taker = self._mods.get(Bot625Taker.name)
             self.prepos.setup(self.defs)
@@ -3024,6 +3154,8 @@ class FVEngine:
         cb = getattr(self._mods.get(module), "on_fill", None)
         if cb is not None:
             cb(tr.order_id, q, tr.price, now)
+        if module == StockMM.name:
+            self._mods[module].record_fill(now, n, q, tr.price)
         if options:
             options.record_fill(n, q, plans)
             if self.final_options and options is self.option_mm:
@@ -3423,7 +3555,9 @@ class FVEngine:
                 why = "next625" if r["side"] != side else "fair_move"
             elif placed or now - t_ev > pp.max_wait_ns:
                 continue
-            if self._used(now) + 1 + (r is not None) > self.budget:
+            qid = self._quotes.get((s, side))
+            pull = qid is not None and self._take_plans.get(qid, ("",))[0] == StockMM.name
+            if self._used(now) + 1 + (r is not None) + pull > self.budget:
                 st["budget_skips"] += 1
                 continue
             if batch is None:
@@ -3433,6 +3567,11 @@ class FVEngine:
                 batch.delete(s, order_id=r["oid"])
                 pp.end(s, why, now)
                 st["deletes_" + why] += 1
+            if pull:
+                self._sent.append(now)               # stock_mm never quotes a side where prepos rests
+                batch.delete(s, order_id=qid)
+                self._quotes.pop((s, side), None)
+                st["pulled_stock_mm"] += 1
             t = ctx.tick(s)
             px = round_to_tick(f - pp.x, t, False) if side == "bid" else round_to_tick(f + pp.x, t, True)
             size = self._prepos_room(ctx, s, side)
@@ -3767,6 +3906,20 @@ class FVEngine:
                 print(f"[fv_engine] ioc_latency.csv off: {exc!r}", file=sys.stderr, flush=True)
         for m in self._slow_mods:
             m.slow(now, ctx)
+        if self.log_dir and now >= self._asml_next and "ASML" in self.groups:
+            self._asml_next = now + 60_000_000_000
+            if self._asml_csv is None:
+                import csv
+                import os
+                path = os.path.join(self.log_dir, "asml_positions.csv")
+                new = not os.path.exists(path)
+                self._asml_csv = csv.writer(open(path, "a", newline="", buffering=1))
+                if new:
+                    self._asml_csv.writerow(["time_ns", "time_utc", "instrument", "position", "group_delta"])
+            pos, (st, fu) = self._positions(), self.groups["ASML"]
+            gd = round(self._group_delta("ASML", now), 1)
+            for i in st + fu:
+                self._asml_csv.writerow([now, _utc_str(now), i, pos.get(i, 0), gd])
         pending = self._taker_pending
         if pending.resolution_ns and now >= getattr(self, "_next_resolution_log", 0):
             self._next_resolution_log = now + 60_000_000_000
@@ -4065,6 +4218,16 @@ class FVEngine:
                     and self._own_cross(exchange, o.instrument, o.side, o.price)):
                 skip(o, "self_trade")
                 continue
+            if o.module == Bot625Taker.name and self._stock_mm is not None:
+                # the taker has priority on room: pull our stock_mm quote on that side if it is in the way
+                qid = self._quotes.get((o.instrument, o.side))
+                q = exchange.get_outstanding_orders(o.instrument).get(qid) if qid else None
+                if (q is not None and self._take_plans.get(qid, ("",))[0] == StockMM.name
+                        and self._capacity(o.instrument, o.side) < o.size and self._used(now) + 2 <= budget):
+                    self._send(exchange, exchange.delete_order, o.instrument, order_id=qid)
+                    self._quotes.pop((o.instrument, o.side), None)
+                    self._taker_risk_snapshot = None
+                    self.stats[StockMM.name]["pulled_for_taker"] += 1
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
             if self._fast is not None and o.module in (Bot625Taker.name, FutBotTaker.name):
                 size -= self._fast.inflight_upto()[1].get((o.instrument, o.side), 0)   # fast IOCs not yet drained
@@ -4291,6 +4454,8 @@ class FVEngine:
                     self.option_mm.quote_live(r.order_id, o)
 
     def _quote_rank(self, inst):
+        if inst in self._stock_mm_insts:     # request priority: taker > stock_mm > the other quotes
+            return -1
         t = _type(self.defs[inst])
         if t == "INDEX_TRACKING_ETF":
             return 0
@@ -4313,6 +4478,8 @@ class FVEngine:
         # orphans: a resting order we no longer track (its delete was refused, e.g. by the guard's rate
         # limit, after the replacement went out) would sit at a stale price; delete it
         tracked = set(self._quotes.values())
+        if self.prepos is not None:            # preposition orders are not quotes: never orphans
+            tracked |= {r["oid"] for r in self.prepos.cur.values()}
         for inst in {k[0] for k in want} | {k[0] for k in self._quotes}:
             for oid in list(exchange.get_outstanding_orders(inst)):
                 if oid not in tracked and self._used(now_ns(exchange)) < self.budget:
@@ -4383,11 +4550,23 @@ class FVEngine:
         risk = self._final_risk(ctx) if self.final_options else None
         option_mark = option_iid = None
         qv_mark = qv_inst = None
+        smm_mark = None
         try:
             for (inst, side), o in order:
                 if qv_mark is not None:
                     self._qv_req[qv_inst] += self._sent.total - qv_mark
                 qv_mark, qv_inst = self._sent.total, inst
+                if smm_mark is not None:            # stock_mm requests, for its own rate cap
+                    self._stock_mm_sent.extend([now_ns(exchange)] * (self._sent.total - smm_mark))
+                    smm_mark = None
+                if inst in self._stock_mm_insts:
+                    t_now = now_ns(exchange)
+                    while self._stock_mm_sent and self._stock_mm_sent[0] <= t_now - 1_000_000_000:
+                        self._stock_mm_sent.popleft()
+                    if o is not None and len(self._stock_mm_sent) >= self._stock_mm.max_req_per_s:
+                        self.stats[StockMM.name]["rate_capped"] += 1
+                        continue                     # keep what rests; withdrawing (o None) is always allowed
+                    smm_mark = self._sent.total
                 if option_mark is not None:
                     if self.option_budget_per_s is not None:
                         self._count_option_requests(option_mark)
@@ -4426,6 +4605,13 @@ class FVEngine:
                         hard = min(hard, self._close_room(o, replacing=True))
                     risk_size = hard
                     size = min(o.size, hard)
+                    if o.module == StockMM.name:   # the taker's room: per_underlying / band, pair limits, its 90 cap
+                        held = cur.volume if cur else 0
+                        gd = lambda i: self._group_delta(self._grp_of[i], now) if i in self._grp_of else 0.0
+                        extra = min(self._taker_room(inst, side, gd), self._taker_trial_room(inst, side, refresh_risk=True)
+                                    + (held if inst in self._taker_risk_stocks else 0))
+                        risk_size = min(risk_size, int(max(0, extra)))
+                        size = min(size, risk_size)
                     if guarded:
                         if hasattr(o, "option_score"):
                             maker = self.option_mm

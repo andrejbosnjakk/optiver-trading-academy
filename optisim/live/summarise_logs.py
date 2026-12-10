@@ -58,6 +58,46 @@ def prepos(d):
     print("  ended:", t.end.value_counts().to_dict())
 
 
+def stock_mm(d):
+    """stock_mm (stock_mm.csv, one row per fill): per stock fills, lots, edge vs fair, 1 s / 5 s markouts; with the
+    % of time at best and the bandit floors (epochs.csv)."""
+    t = read(d, "stock_mm.csv")
+    if t is None or not len(t):
+        return
+    mins = max((t.time_ns.max() - t.time_ns.min()) / 6e10, 1e-9)
+    t["lots"] = t.q.abs()
+    g = t.groupby("stock")
+    out = pd.DataFrame({"fills": g.size(), "lots": g.lots.sum(), "lots_per_min": (g.lots.sum() / mins).round(0),
+                        "edge": g.edge.sum().round(1), "edge_per_lot": (g.edge.sum() / g.lots.sum()).round(4),
+                        "markout_1s": g.markout_1s.sum().round(1), "markout_5s": g.markout_5s.sum().round(1),
+                        "net_5s_per_lot": ((g.edge.sum() + g.markout_5s.sum()) / g.lots.sum()).round(4)})
+    e = read(d, "epochs.csv")
+    if e is not None and len(e):
+        e = e[e.instrument.isin(out.index)]
+        out["pct_best"] = e.groupby("instrument").pct_best.mean().round(1)
+        out["floor_last"] = e.groupby("instrument").floor.last()
+        out["floor_mean"] = e.groupby("instrument").floor.mean().round(3)
+    out.loc["all"] = out.sum(numeric_only=True)
+    for c in ("edge_per_lot", "net_5s_per_lot"):
+        out.loc["all", c] = round(((t.edge.sum() + (t.markout_5s.sum() if c == "net_5s_per_lot" else 0)) / t.lots.sum()), 4)
+    for c in ("pct_best", "floor_last", "floor_mean"):
+        if c in out:
+            out.loc["all", c] = None
+    print(f"\nstock_mm ({mins:.1f} min):")
+    print(out.to_string())
+
+
+def asml_positions(d):
+    """ASML complex (stock, dual, futures) positions and group delta, every minute (asml_positions.csv)."""
+    t = read(d, "asml_positions.csv")
+    if t is None or not len(t):
+        return
+    p = t.pivot_table(index="time_utc", columns="instrument", values="position", aggfunc="last")
+    p["group_delta"] = t.groupby("time_utc").group_delta.last()
+    print("\nASML complex positions, every minute:")
+    print(p.to_string())
+
+
 def ioc_latency(d):
     """625 IOC reaction path (ioc_latency.csv, wall ns on our box; the exchange's clock may be offset by a
     constant): exchange book -> our receive -> pass start -> detection -> send call -> reply, budget wait."""
@@ -172,6 +212,8 @@ def main(argv=None):
     taker(d)
     taker(d, "fut_bot_taker", ("fut_taker.csv", "fut_detections.csv"))
     prepos(d)
+    stock_mm(d)
+    asml_positions(d)
     ioc_latency(d)
     offsets(d, a.jump, a.jump_window_min, a.news_window_s)
 
