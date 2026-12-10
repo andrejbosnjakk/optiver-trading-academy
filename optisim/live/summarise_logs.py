@@ -58,7 +58,7 @@ def prepos(d):
     print("  ended:", t.end.value_counts().to_dict())
 
 
-def stock_mm(d):
+def stock_mm(d, requests=None):
     """stock_mm (stock_mm.csv, one row per fill): per stock fills, lots, edge vs fair, 1 s / 5 s markouts; with the
     % of time at best and the bandit floors (epochs.csv)."""
     t = read(d, "stock_mm.csv")
@@ -77,14 +77,59 @@ def stock_mm(d):
         out["pct_best"] = e.groupby("instrument").pct_best.mean().round(1)
         out["floor_last"] = e.groupby("instrument").floor.last()
         out["floor_mean"] = e.groupby("instrument").floor.mean().round(3)
+    if requests is not None:
+        out["requests"] = requests.reindex(out.index).fillna(0).astype(int)
+        out["edge_per_request"] = (out.edge / out.requests.where(out.requests > 0)).round(3)
     out.loc["all"] = out.sum(numeric_only=True)
     for c in ("edge_per_lot", "net_5s_per_lot"):
         out.loc["all", c] = round(((t.edge.sum() + (t.markout_5s.sum() if c == "net_5s_per_lot" else 0)) / t.lots.sum()), 4)
+    if "edge_per_request" in out:
+        out.loc["all", "edge_per_request"] = round(t.edge.sum() / max(out.loc["all", "requests"], 1), 3)
     for c in ("pct_best", "floor_last", "floor_mean"):
         if c in out:
             out.loc["all", c] = None
     print(f"\nstock_mm ({mins:.1f} min):")
     print(out.to_string())
+
+
+MODULE_NAMES = {"bot625_taker": "taker", "bot625_preposition": "prepos", "stock_mm": "stock_mm", "fut_mm": "fut_mm",
+                "idx_mm": "idx_mm", "dual_arb": "dual", "hedges": "hedges"}
+
+
+def requests_by_module(d):
+    """Requests and edge per module (requests.csv, cumulative, last snapshot): edge per request. Hedges: edge = -cost."""
+    t = read(d, "requests.csv")
+    if t is None or not len(t):
+        return None
+    last = t[t.time_ns == t.time_ns.max()]
+    req = last[last.instrument != "edge"].groupby("module").requests.sum()
+    e = last[last.instrument == "edge"].set_index("module")
+    rows = {}
+    for mod, name in MODULE_NAMES.items():
+        if mod == "hedges":
+            edge = -e[e.index.str.startswith("hedge_")].cost.sum()
+        else:
+            edge = e.edge.get(mod, 0.0)
+        n = int(req.get(mod, 0))
+        rows[name] = dict(requests=n, edge=round(edge, 1), edge_per_request=round(edge / n, 3) if n else None)
+    rows["other"] = dict(requests=int(req.get("other", 0)), edge=None, edge_per_request=None)
+    mins = max((t.time_ns.max() - t.time_ns.min()) / 6e10, 1e-9)
+    out = pd.DataFrame(rows).T
+    out["requests_per_s"] = (out.requests.astype(float) / (mins * 60)).round(2)
+    print(f"\nrequests and edge per module (requests.csv, first..last snapshot {mins:.1f} min; requests cumulative):")
+    print(out.to_string())
+    return last[(last.module == "stock_mm") & (last.instrument != "edge")].set_index("instrument").requests
+
+
+def taker_budget_blocks(d):
+    det = read(d, "detections.csv")
+    if det is None or not len(det):
+        return
+    b = det[det.outcome.astype(str).str.startswith("budget")]
+    mins = max((det.time_ns.max() - det.time_ns.min()) / 6e10, 1e-9)
+    print(f"\ntaker budget-blocks: {len(b)} ({len(b) / mins:.1f}/min); per minute:")
+    if len(b):
+        print(pd.to_datetime(b.time_ns, utc=True).dt.floor("1min").value_counts().sort_index().to_string())
 
 
 def asml_positions(d):
@@ -212,7 +257,9 @@ def main(argv=None):
     taker(d)
     taker(d, "fut_bot_taker", ("fut_taker.csv", "fut_detections.csv"))
     prepos(d)
-    stock_mm(d)
+    smm_req = requests_by_module(d)
+    stock_mm(d, smm_req)
+    taker_budget_blocks(d)
     asml_positions(d)
     ioc_latency(d)
     offsets(d, a.jump, a.jump_window_min, a.news_window_s)

@@ -33,11 +33,29 @@ def test_never_crosses_the_other_side():
 
 
 def test_inventory_skew_shifts_both_quotes():
-    q = quotes(mm(), ctx(79.98, 80.02, pos=95))     # long 95: ref 0.02 lower
-    assert q == {"bid": (79.95, 95), "ask": (80.01, 95)}
+    q = quotes(mm(), ctx(79.98, 80.02, pos=95))     # long 95: ref 0.04 lower
+    assert q == {"bid": (79.93, 95), "ask": (80.01, 95)}
 
 
 def test_blocked_side_is_not_quoted():
     m = mm()
     m.blocked = lambda i, side: side == "bid"
     assert set(quotes(m, ctx(79.90, 80.10))) == {"ask"}
+
+
+def test_requote_only_when_worse_than_best_or_fair_moved_half_a_floor_or_filled():
+    m = mm()
+    c = ctx(79.90, 80.10)
+    assert quotes(m, c)["bid"] == (79.91, 95)
+    ours = {1: NS(side="bid", price=79.91, volume=95)}
+    m.quote_ids = {1}
+    c = ctx(79.90, 80.10, orders=ours)
+    c.fv = lambda i: 80.01                      # fair +0.01 < floor / 2: keep
+    assert quotes(m, c)["bid"][0] == 79.91
+    c.best = lambda i, side, exclude_own=False: {"bid": (79.92, 100), "ask": (80.10, 100)}[side]
+    assert quotes(m, c)["bid"][0] == 79.93      # someone 1 tick better: requote
+    ours[1].price = 79.93
+    c = ctx(79.90, 80.10, orders=ours)
+    assert quotes(m, c)["bid"][0] == 79.93      # target 79.91 differs, fair back 0.01 only: keep
+    m.record_fill(0, "MU", 5, 79.93)
+    assert quotes(m, c)["bid"][0] == 79.91      # after a fill: requote

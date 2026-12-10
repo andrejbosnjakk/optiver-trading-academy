@@ -50,6 +50,7 @@ TAKER_STARVED_NS = 250_000_000        # options stay off this long after a 625 d
 TAKER_CAP_NS = 5_000_000_000
 TAKER_REPEAT_NS = 30_000_000_000
 MU_UBER_LIMIT = 95
+STOCK_MM_TAKER_ROOM = 30              # stock_mm leaves this much of the pair / index caps to the 625 taker
 MU_UBER_STOCKS = ("MU", "UBER")
 # per_underlying_hedged for standalone stocks: value_A = pos_A + beta * (mid_B / mid_A) * pos_B, fitted on the
 # exchange's notices (runs/latest_20261206/deploy18_delta_audit.py): MU-UBER 13 notices (0.81), PLTR-SNDK the 7
@@ -1130,13 +1131,14 @@ class StockMM(_CompMM):
     requote_ticks = 1.0
     STOCKS = ("TSLA", "SAP", "UBER", "MU", "RDDT", "PLTR", "SNDK", "NVDA")
 
-    def __init__(self, stocks=None, floor=0.03, size=95, inv_skew=0.02, max_req_per_s=8):
+    def __init__(self, stocks=None, floor=0.03, size=95, inv_skew=0.04, max_req_per_s=5):
         super().__init__(size, 0.0, 0.0)
         self.stocks_arg = stocks
         self.floor0, self.inv_skew, self.max_req_per_s = floor, inv_skew, max_req_per_s
         self.last_fair = {}
         self.blocked = lambda inst, side: False   # engine: prepos has a live order on (inst, side)
         self.quote_ids = set()                    # engine: our quote order ids (its _quotes values)
+        self.filled = set()                       # (inst, side) filled since its last requote: may requote / grow
         self.fills = deque()          # (t, inst, q, price, fair, floor) waiting for the 5 s markout
         self.marks = {}               # fill index -> fair 1 s later
         self.csv = None
@@ -1194,19 +1196,24 @@ class StockMM(_CompMM):
             if opp is not None:
                 target = min(target, round_to_tick(opp[0] - t, t, False))
         if cur is not None and abs(cur.price - target) > 1e-9:
+            # requote only if the target is >= 1 tick away AND (fair moved >= floor / 2 since the last quote OR
+            # we are >= 1 tick worse than the best other), or after a fill, or when forced (crossing / inside floor)
             ref0 = self._set_ref.get((inst, side))
             sgn = 1 if side == "ask" else -1
-            improved_on = other is not None and sgn * (other[0] - cur.price) < 1e-9
+            worse = other is not None and sgn * (cur.price - other[0]) >= t - 1e-9
+            moved = ref0 is None or abs(ref - ref0) >= fl / 2 - 1e-9
             crossing = opp is not None and (cur.price <= opp[0] + 1e-9 if side == "ask" else cur.price >= opp[0] - 1e-9)
             through = (cur.price < ref + fl - 1e-9) if side == "ask" else (cur.price > ref - fl + 1e-9)
-            if (ref0 is not None and abs(ref - ref0) < self.requote_ticks * t - 1e-9 and not improved_on
-                    and not crossing and not through):
+            far = abs(cur.price - target) >= t - 1e-9
+            if not (crossing or through or (inst, side) in self.filled or (far and (moved or worse))):
                 return cur.price
         if cur is None or abs(cur.price - target) > 1e-9:
             self._set_ref[(inst, side)] = ref
+            self.filled.discard((inst, side))
         return target
 
     def record_fill(self, now, inst, q, price):
+        self.filled.add((inst, "bid" if q > 0 else "ask"))
         f = self.last_fair.get(inst)
         if f is not None:
             self.fills.append([now, inst, q, price, f, self.floor.get(inst), None])
@@ -2708,6 +2715,8 @@ class FVEngine:
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         self._index_deltas = {}
         self._asml_csv, self._asml_next = None, 0
+        self._req = defaultdict(int)          # (module, instrument) -> requests sent (requests.csv every minute)
+        self._req_csv, self._req_next = None, 0
         self._fast, self._fast_fills = None, {}   # live --fast-path: guard.FastPath, fills of its undrained IOCs
         if taker_arm_after_s is not None and (not math.isfinite(taker_arm_after_s) or taker_arm_after_s < 0):
             raise ValueError("taker_arm_after_s must be finite and nonnegative")
@@ -3524,6 +3533,16 @@ class FVEngine:
             self._timing["@pass_total"].append(time.perf_counter_ns() - self._pass_t0)
 
     # ---- bot625_preposition ----
+    def _defer_for_taker(self, now, need):
+        """prepos / stock_mm leave the last 3 requests of the rolling second to the taker while one of its
+        detections is waiting for budget (this pass, or within TAKER_STARVED_NS of it)."""
+        if not (self._taker_waiting or now < self._taker_starved_until):
+            return False
+        if self._used(now) + need > self.budget - 3:
+            self.stats["taker_priority"]["deferred"] += 1
+            return True
+        return False
+
     def _prepos_room(self, ctx, s, side):
         """Lots a preposition order may rest: the same authority as the taker's IOCs (position + every working
         order within the limit, the taker's trial / pair / per_underlying room, the hedged exposure)."""
@@ -3537,6 +3556,14 @@ class FVEngine:
             pp.book_events(ctx)
         now = now_ns(exchange)
         batch, inserts = None, []
+        mark = self._sent.total
+        try:
+            self._preposition_stocks(exchange, ctx, pp, st, now, inserts, [batch])
+        finally:
+            self._req[(Preposition.name, "*")] += self._sent.total - mark
+
+    def _preposition_stocks(self, exchange, ctx, pp, st, now, inserts, holder):
+        batch = holder[0]
         for s in pp.stocks:
             r = pp.cur.get(s)
             if r is not None and r["oid"] not in exchange.get_outstanding_orders(s):
@@ -3557,7 +3584,8 @@ class FVEngine:
                 continue
             qid = self._quotes.get((s, side))
             pull = qid is not None and self._take_plans.get(qid, ("",))[0] == StockMM.name
-            if self._used(now) + 1 + (r is not None) + pull > self.budget:
+            need = 1 + (r is not None) + pull
+            if self._used(now) + need > self.budget or self._defer_for_taker(now, need):
                 st["budget_skips"] += 1
                 continue
             if batch is None:
@@ -3906,6 +3934,24 @@ class FVEngine:
                 print(f"[fv_engine] ioc_latency.csv off: {exc!r}", file=sys.stderr, flush=True)
         for m in self._slow_mods:
             m.slow(now, ctx)
+        if self.log_dir and now >= self._req_next:     # cumulative requests per module and instrument
+            self._req_next = now + 10_000_000_000
+            if self._req_csv is None:
+                import csv
+                import os
+                path = os.path.join(self.log_dir, "requests.csv")
+                new = not os.path.exists(path)
+                self._req_csv = csv.writer(open(path, "a", newline="", buffering=1))
+                if new:
+                    self._req_csv.writerow(["time_ns", "module", "instrument", "requests", "edge", "cost"])
+            other = self._sent.total - sum(self._req.values())
+            for (mod, inst), n in sorted(self._req.items()):
+                self._req_csv.writerow([now, mod, inst, n, None, None])
+            self._req_csv.writerow([now, "other", "*", other, None, None])
+            for k, v in self.stats.items():          # module edge / hedge cost, cumulative
+                if "edge_lots" in v or "cost" in v:
+                    self._req_csv.writerow([now, k, "edge", None, round(v.get("edge_lots", 0.0), 2),
+                                            round(v.get("cost", 0.0), 2)])
         if self.log_dir and now >= self._asml_next and "ASML" in self.groups:
             self._asml_next = now + 60_000_000_000
             if self._asml_csv is None:
@@ -3970,11 +4016,13 @@ class FVEngine:
 
     def _send_hedges(self, exchange, ctx, now):
         batch, sent = self._batch(exchange), []
+        mark = self._sent.total
         try:
             self._queue_hedges(exchange, ctx, now, batch, sent)
         finally:
             batch.flush()
             self._pc = None
+            self._req[("hedges", "*")] += self._sent.total - mark
         for inst, p in sent:
             r = p.result()
             if r.success:
@@ -4225,6 +4273,7 @@ class FVEngine:
                 if (q is not None and self._take_plans.get(qid, ("",))[0] == StockMM.name
                         and self._capacity(o.instrument, o.side) < o.size and self._used(now) + 2 <= budget):
                     self._send(exchange, exchange.delete_order, o.instrument, order_id=qid)
+                    self._req[(StockMM.name, o.instrument)] += 1
                     self._quotes.pop((o.instrument, o.side), None)
                     self._taker_risk_snapshot = None
                     self.stats[StockMM.name]["pulled_for_taker"] += 1
@@ -4298,6 +4347,7 @@ class FVEngine:
             t_send = time.time_ns() if self._lat_csv is not None and o.module == Bot625Taker.name else None
             r = self._send(exchange, exchange.insert_order, o.instrument, price=o.price, volume=size, side=o.side,
                            order_type="ioc")
+            self._req[(o.module, o.instrument)] += 1
             if t_send is not None:
                 try:
                     self._log_ioc_latency(o, ctx, size, t_send, r)
@@ -4551,6 +4601,7 @@ class FVEngine:
         option_mark = option_iid = None
         qv_mark = qv_inst = None
         smm_mark = None
+        req_mark = req_key = None
         try:
             for (inst, side), o in order:
                 if qv_mark is not None:
@@ -4559,6 +4610,11 @@ class FVEngine:
                 if smm_mark is not None:            # stock_mm requests, for its own rate cap
                     self._stock_mm_sent.extend([now_ns(exchange)] * (self._sent.total - smm_mark))
                     smm_mark = None
+                if req_mark is not None:
+                    self._req[req_key] += self._sent.total - req_mark
+                req_mark = self._sent.total
+                qmod = o.module if o is not None else self._take_plans.get(self._quotes.get((inst, side)), ("quotes",))[0]
+                req_key = (qmod, inst)
                 if inst in self._stock_mm_insts:
                     t_now = now_ns(exchange)
                     while self._stock_mm_sent and self._stock_mm_sent[0] <= t_now - 1_000_000_000:
@@ -4566,6 +4622,8 @@ class FVEngine:
                     if o is not None and len(self._stock_mm_sent) >= self._stock_mm.max_req_per_s:
                         self.stats[StockMM.name]["rate_capped"] += 1
                         continue                     # keep what rests; withdrawing (o None) is always allowed
+                    if o is not None and self._defer_for_taker(t_now, 2):
+                        continue
                     smm_mark = self._sent.total
                 if option_mark is not None:
                     if self.option_budget_per_s is not None:
@@ -4610,6 +4668,8 @@ class FVEngine:
                         gd = lambda i: self._group_delta(self._grp_of[i], now) if i in self._grp_of else 0.0
                         extra = min(self._taker_room(inst, side, gd), self._taker_trial_room(inst, side, refresh_risk=True)
                                     + (held if inst in self._taker_risk_stocks else 0))
+                        if inst in self._shared_pair or self.fair.w.get(inst):
+                            extra -= STOCK_MM_TAKER_ROOM   # paired / index stocks: keep room for the taker
                         risk_size = min(risk_size, int(max(0, extra)))
                         size = min(size, risk_size)
                     if guarded:
@@ -4662,6 +4722,11 @@ class FVEngine:
                     if size != cur.volume:
                         if cur.volume <= risk_size and not self._routine_quote_room(now):
                             continue
+                        if (o.module == StockMM.name and size > cur.volume
+                                and (inst, side) not in self._stock_mm.filled):
+                            continue        # stock_mm grows a resting quote only after a fill (shrinking: forced)
+                        if o.module == StockMM.name:
+                            self._stock_mm.filled.discard((inst, side))
                         if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
                             if not can_add or (self.prioritize_actions and cur.volume >= max(1, size // 2)):
                                 continue
@@ -4742,6 +4807,10 @@ class FVEngine:
         finally:
             if qv_mark is not None:
                 self._qv_req[qv_inst] += self._sent.total - qv_mark
+            if req_mark is not None:
+                self._req[req_key] += self._sent.total - req_mark
+            if smm_mark is not None:
+                self._stock_mm_sent.extend([now_ns(exchange)] * (self._sent.total - smm_mark))
             if option_mark is not None:
                 if self.option_budget_per_s is not None:
                     self._count_option_requests(option_mark)
