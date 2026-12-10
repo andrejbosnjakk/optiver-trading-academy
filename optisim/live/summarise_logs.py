@@ -80,11 +80,25 @@ def stock_mm(d, requests=None):
     if requests is not None:
         out["requests"] = requests.reindex(out.index).fillna(0).astype(int)
         out["edge_per_request"] = (out.edge / out.requests.where(out.requests > 0)).round(3)
+        out["requests_per_fill"] = (out.requests / out.fills).round(2)
+    if "age_ms" in t:                    # queue age of the order at fill
+        out["pct_fills_age_gt1s"] = (g.age_ms.apply(lambda a: (a > 1000).mean() * 100)).round(1)
+        out["median_age_ms"] = g.age_ms.median().round(0)
+    qd = read(d, "stock_mm_queue.csv")
+    if qd is not None and len(qd):
+        last = qd[qd.time_ns == qd.time_ns.max()].set_index("stock")
+        out["danger_pulls"] = last.danger_pulls.reindex(out.index).fillna(0).astype(int)
+        out["second_orders"] = last.second_orders.reindex(out.index).fillna(0).astype(int)
     out.loc["all"] = out.sum(numeric_only=True)
     for c in ("edge_per_lot", "net_5s_per_lot"):
         out.loc["all", c] = round(((t.edge.sum() + (t.markout_5s.sum() if c == "net_5s_per_lot" else 0)) / t.lots.sum()), 4)
     if "edge_per_request" in out:
         out.loc["all", "edge_per_request"] = round(t.edge.sum() / max(out.loc["all", "requests"], 1), 3)
+    if "requests_per_fill" in out:
+        out.loc["all", "requests_per_fill"] = round(out.loc["all", "requests"] / max(out.loc["all", "fills"], 1), 2)
+    if "age_ms" in t:
+        out.loc["all", "pct_fills_age_gt1s"] = round((t.age_ms > 1000).mean() * 100, 1)
+        out.loc["all", "median_age_ms"] = t.age_ms.median()
     for c in ("pct_best", "floor_last", "floor_mean"):
         if c in out:
             out.loc["all", c] = None

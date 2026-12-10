@@ -1135,6 +1135,11 @@ class StockMM(_CompMM):
     def __init__(self, stocks=None, floor=0.03, size=95, inv_skew=0.04, max_req_per_s=5, strict=True):
         super().__init__(size, 0.0, 0.0)
         self.strict = strict          # False: the live25 requote rule and amends (live27)
+        self.queue = False            # True: queue-holding requote rules (live29, see _queue_price)
+        self.danger = defaultdict(int)            # inst -> quotes pulled by rule 1 (edge < 1 tick)
+        self._danger_oids = set()
+        self.extras = defaultdict(int)            # inst -> second orders added to restore size
+        self.born = {}                            # oid -> time placed (queue age at fill)
         self.stocks_arg = stocks
         self.floor0, self.inv_skew, self.max_req_per_s = floor, inv_skew, max_req_per_s
         self.last_fair = {}
@@ -1159,7 +1164,13 @@ class StockMM(_CompMM):
         new = not os.path.exists(path)
         self.csv = csv.writer(open(path, "a", newline="", buffering=1))
         if new:
-            self.csv.writerow(["time_ns", "stock", "q", "price", "fair", "floor", "edge", "markout_1s", "markout_5s"])
+            self.csv.writerow(["time_ns", "stock", "q", "price", "fair", "floor", "edge", "markout_1s", "markout_5s",
+                               "age_ms"])
+        path = os.path.join(log_dir, "stock_mm_queue.csv")      # cumulative rule-1 pulls / second orders
+        new = not os.path.exists(path)
+        self.qcsv, self._q_next = csv.writer(open(path, "a", newline="", buffering=1)), 0
+        if new:
+            self.qcsv.writerow(["time_ns", "stock", "danger_pulls", "second_orders"])
 
     def opportunities(self, ctx):
         self._account(ctx)
@@ -1180,6 +1191,27 @@ class StockMM(_CompMM):
                                band=ctx.in_group(inst) if hasattr(ctx, "in_group") else True))
         return out
 
+    def _queue_price(self, inst, side, t, ref, fl, target, cur, other):
+        """live29 queue-holding rules for a resting quote (edge vs the skewed fair `ref`):
+        1. edge < 1 tick: pull (None; the engine always allows a withdrawal).
+        2. 1 tick <= edge <= floor + 2 ticks: keep, whatever fair, skew, the floor or the others do.
+        3. edge > floor + 2 ticks and someone else is better than us: move to the target (tightest price with
+           edge >= floor, at most 1 tick better than the best other). 4. Never move because someone joined us."""
+        if cur is None:
+            return target
+        sgn = 1 if side == "ask" else -1
+        edge = sgn * (cur.price - ref)
+        if edge < t - 1e-9:
+            oid = getattr(cur, "order_id", None)
+            if oid not in self._danger_oids:
+                self._danger_oids.add(oid)
+                self.danger[inst] += 1
+            return None
+        if edge <= fl + 2 * t + 1e-9:
+            return cur.price
+        behind = other is not None and sgn * (cur.price - other[0]) > 1e-9
+        return target if behind else cur.price
+
     def _price(self, ctx, inst, side, fair, cur, other):
         t = ctx.tick(inst)
         ref = fair - self.inv_skew * ctx.pos.get(inst, 0) / 95.0
@@ -1197,6 +1229,8 @@ class StockMM(_CompMM):
                 target = min(target, round_to_tick(other[0] + t, t, False))
             if opp is not None:
                 target = min(target, round_to_tick(opp[0] - t, t, False))
+        if self.queue:
+            return self._queue_price(inst, side, t, ref, fl, target, cur, other)
         if cur is not None and abs(cur.price - target) > 1e-9 and not self.strict:
             # live25: keep until the reference moved >= 1 tick or someone is at or better than us
             ref0 = self._set_ref.get((inst, side))
@@ -1224,25 +1258,31 @@ class StockMM(_CompMM):
             self.filled.discard((inst, side))
         return target
 
-    def record_fill(self, now, inst, q, price):
+    def record_fill(self, now, inst, q, price, oid=None):
         self.filled.add((inst, "bid" if q > 0 else "ask"))
         f = self.last_fair.get(inst)
+        born = self.born.get(oid)
         if f is not None:
-            self.fills.append([now, inst, q, price, f, self.floor.get(inst), None])
+            self.fills.append([now, inst, q, price, f, self.floor.get(inst), None,
+                               None if born is None else round((now - born) / 1e6, 1)])
 
     def slow(self, now, ctx):
+        if getattr(self, "qcsv", None) is not None and now >= self._q_next:
+            self._q_next = now + 10_000_000_000
+            for inst in self.insts:
+                self.qcsv.writerow([now, inst, self.danger[inst], self.extras[inst]])
         for r in self.fills:
             if r[6] is None and now >= r[0] + 1_000_000_000:
                 r[6] = self.last_fair.get(r[1])
             elif r[6] is None:
                 break
         while self.fills and now >= self.fills[0][0] + 5_000_000_000:
-            t, inst, q, price, f, fl, f1 = self.fills.popleft()
+            t, inst, q, price, f, fl, f1, age = self.fills.popleft()
             f5 = self.last_fair.get(inst)
             if self.csv is not None:
                 self.csv.writerow([t, inst, q, price, round(f, 4), fl, round((f - price) * q, 4),
                                    None if f1 is None else round((f1 - f) * q, 4),
-                                   None if f5 is None else round((f5 - f) * q, 4)])
+                                   None if f5 is None else round((f5 - f) * q, 4), age])
 
 
 class IdxMM(_CompMM):
@@ -2547,7 +2587,7 @@ class FVEngine:
                  fut_taker_etf=False, select_tiers=False, requote_delete_all=False, prepos=False, prepos_x=0.07,
                  prepos_stocks=None, prepos_cancel=0.03, prepos_trigger=0.05, prepos_taker_min_x=0.10,
                  stock_mm_req_per_s=5, stock_mm_skew=0.04, stock_mm_strict=True, stock_mm_taker_room=STOCK_MM_TAKER_ROOM,
-                 taker_defer=True, fut_mm_pos_cap=0, fut_mm_sum_cap=0, stock_mm_stocks=None):
+                 taker_defer=True, fut_mm_pos_cap=0, fut_mm_sum_cap=0, stock_mm_stocks=None, stock_mm_queue=False):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -2737,6 +2777,8 @@ class FVEngine:
                 m.max_req_per_s, m.inv_skew, m.strict = int(stock_mm_req_per_s), float(stock_mm_skew), bool(stock_mm_strict)
                 if stock_mm_stocks is not None:
                     m.stocks_arg = stock_mm_stocks
+                m.queue = bool(stock_mm_queue)
+        self._smm_extra = {}                  # (inst, side) -> stock_mm's second order at the quote's price (queue mode)
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         self._index_deltas = {}
         self._asml_csv, self._asml_next = None, 0
@@ -3189,7 +3231,7 @@ class FVEngine:
         if cb is not None:
             cb(tr.order_id, q, tr.price, now)
         if module == StockMM.name:
-            self._mods[module].record_fill(now, n, q, tr.price)
+            self._mods[module].record_fill(now, n, q, tr.price, tr.order_id)
         if options:
             options.record_fill(n, q, plans)
             if self.final_options and options is self.option_mm:
@@ -3609,7 +3651,8 @@ class FVEngine:
                 continue
             qid = self._quotes.get((s, side))
             pull = qid is not None and self._take_plans.get(qid, ("",))[0] == StockMM.name
-            need = 1 + (r is not None) + pull
+            xid = self._smm_extra.get((s, side)) if pull else None
+            need = 1 + (r is not None) + pull + (xid is not None)
             if self._used(now) + need > self.budget or self._defer_for_taker(now, need):
                 st["budget_skips"] += 1
                 continue
@@ -3625,6 +3668,10 @@ class FVEngine:
                 batch.delete(s, order_id=qid)
                 self._quotes.pop((s, side), None)
                 st["pulled_stock_mm"] += 1
+                if xid is not None:
+                    self._sent.append(now)
+                    batch.delete(s, order_id=xid)
+                    self._smm_extra.pop((s, side), None)
             t = ctx.tick(s)
             px = round_to_tick(f - pp.x, t, False) if side == "bid" else round_to_tick(f + pp.x, t, True)
             size = self._prepos_room(ctx, s, side)
@@ -4300,6 +4347,10 @@ class FVEngine:
                     self._send(exchange, exchange.delete_order, o.instrument, order_id=qid)
                     self._req[(StockMM.name, o.instrument)] += 1
                     self._quotes.pop((o.instrument, o.side), None)
+                    xid = self._smm_extra.pop((o.instrument, o.side), None)
+                    if xid is not None and self._used(now) + 2 <= budget:
+                        self._send(exchange, exchange.delete_order, o.instrument, order_id=xid)
+                        self._req[(StockMM.name, o.instrument)] += 1
                     self._taker_risk_snapshot = None
                     self.stats[StockMM.name]["pulled_for_taker"] += 1
             size = min(o.size, int(self._capacity(o.instrument, o.side)))
@@ -4520,7 +4571,13 @@ class FVEngine:
             self._pc = None
         for key, o, p in inserts:
             r = p.result()
-            if r.success:
+            if r.success and o.module == StockMM.name:
+                self._stock_mm.born[r.order_id] = now_ns(exchange)
+            if r.success and len(key) == 3:        # stock_mm second order (queue mode)
+                self._smm_extra[key[:2]] = r.order_id
+                self._quote_px[r.order_id] = o.price
+                self._take_plans[r.order_id] = (o.module, o.plans, o.group)
+            elif r.success:
                 self._quotes[key] = r.order_id
                 self._quote_px[r.order_id] = o.price
                 self._quote_left[r.order_id] = self._batch_sizes.get(key, 0)
@@ -4570,7 +4627,7 @@ class FVEngine:
             want.setdefault((o.instrument, o.side), o)
         # orphans: a resting order we no longer track (its delete was refused, e.g. by the guard's rate
         # limit, after the replacement went out) would sit at a stale price; delete it
-        tracked = set(self._quotes.values())
+        tracked = set(self._quotes.values()) | set(self._smm_extra.values())
         if self.prepos is not None:            # preposition orders are not quotes: never orphans
             tracked |= {r["oid"] for r in self.prepos.cur.values()}
         for inst in {k[0] for k in want} | {k[0] for k in self._quotes}:
@@ -4684,6 +4741,19 @@ class FVEngine:
                 if oid and cur is None:
                     del self._quotes[(inst, side)]
                     oid = None
+                if (inst, side) in self._smm_extra:     # stock_mm queue mode: the second order at our price
+                    xid = self._smm_extra[(inst, side)]
+                    xo = exchange.get_outstanding_orders(inst).get(xid)
+                    if xo is None:
+                        del self._smm_extra[(inst, side)]
+                    elif cur is None and o is not None and abs(xo.price - o.price) < 1e-9:
+                        self._quotes[(inst, side)] = oid = xid      # the first one filled: the second takes over
+                        cur = xo
+                        del self._smm_extra[(inst, side)]
+                    elif cur is None or o is None or abs(xo.price - cur.price) > 1e-9 or abs(o.price - xo.price) > 1e-9:
+                        self._sent.append(now)
+                        batch.delete(inst, order_id=xid)
+                        del self._smm_extra[(inst, side)]
                 guarded = risk is not None and inst in risk.weights
                 if guarded and cur and risk.room(inst, side, cur.volume, existing=cur.volume) < cur.volume:
                     o = None
@@ -4770,16 +4840,35 @@ class FVEngine:
                     if size != cur.volume:
                         if cur.volume <= risk_size and not self._routine_quote_room(now):
                             continue
-                        if (o.module == StockMM.name and self._stock_mm.strict and size > cur.volume
+                        if (o.module == StockMM.name and self._stock_mm.strict and not self._stock_mm.queue and size > cur.volume
                                 and (inst, side) not in self._stock_mm.filled):
                             continue        # stock_mm grows a resting quote only after a fill (shrinking: forced)
                         if o.module == StockMM.name:
                             self._stock_mm.filled.discard((inst, side))
+                        if o.module == StockMM.name and self._stock_mm.queue and size > cur.volume:
+                            # restore size with a second order at the same price: the first keeps its queue place
+                            if (inst, side) in self._smm_extra or not can_add:
+                                continue
+                            add = size - cur.volume
+                            if guarded:
+                                add = risk.room(inst, side, add)
+                            add = exposure.room(inst, side, add)
+                            if add < 1:
+                                continue
+                            exposure.reserve(inst, side, add)
+                            if guarded:
+                                risk.reserve(inst, side, add)
+                            self._sent.append(now)
+                            self._batch_sizes[(inst, side, 2)] = add
+                            self._stock_mm.extras[inst] += 1
+                            inserts.append(((inst, side, 2), o, batch.insert(inst, price=o.price, volume=add, side=side,
+                                                                             order_type="limit")))
+                            continue
                         if size > cur.volume:   # an in-flight fill + the new volume must fit: assume it all fills
                             if not can_add or (self.prioritize_actions and cur.volume >= max(1, size // 2)):
                                 continue
                             size = max(cur.volume, size - cur.volume)
-                        elif cur.volume - 1 + size > hard:
+                        elif cur.volume - 1 + size > hard and not (o.module == StockMM.name and self._stock_mm.queue):
                             # an amend sets the remaining volume: after an in-flight fill of up to
                             # cur.volume - 1 lots, a smaller amend can still add exposure past the limit
                             self._sent.append(now)
