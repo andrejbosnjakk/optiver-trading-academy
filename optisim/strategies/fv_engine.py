@@ -56,7 +56,8 @@ MU_UBER_STOCKS = ("MU", "UBER")
 # exchange's notices (runs/latest_20261206/deploy18_delta_audit.py): MU-UBER 13 notices (0.81), PLTR-SNDK the 7
 # logs19 notices (1.0974, all within 0.2 lots). The pre-trade limit keeps |value_A| <= 95 on the worst case.
 SHARED_LIMIT_PAIRS = {"MU": ("UBER", 0.81), "PLTR": ("SNDK", 1.0974)}
-ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625}
+ETF_HEDGE_WEIGHTS = {"TSLA": 2.2453889 * 0.0625, "NVDA": 0.9532062 * 0.0625,
+                     "AAPL": 0.129 * 0.0625}   # AAPL: weight ~119-129 / divisor 1000, upper end (no notices yet)
 # The same limit also counts OB5X futures (0.25 index units a lot) and OB5X options (0.25 x delta a lot): live22's 19
 # TSLA notices (10:45:44-10:46:17), where one OB5X_202706_F lot moved the value 0.57 = 2.245 x 0.25 and one deep ITM
 # OB5X_202703_080C lot 0.53-0.56. value = own + w x (0.0625 ETF + 0.25 futures + 0.25 delta options).
@@ -2545,7 +2546,8 @@ class FVEngine:
                  mid_pass_taker=False, taker_order_feed=False, group_risk=False, fut_taker_duals=False,
                  fut_taker_etf=False, select_tiers=False, requote_delete_all=False, prepos=False, prepos_x=0.07,
                  prepos_stocks=None, prepos_cancel=0.03, prepos_trigger=0.05, prepos_taker_min_x=0.10,
-                 stock_mm_req_per_s=5, stock_mm_skew=0.04, stock_mm_strict=True, stock_mm_taker_room=STOCK_MM_TAKER_ROOM):
+                 stock_mm_req_per_s=5, stock_mm_skew=0.04, stock_mm_strict=True, stock_mm_taker_room=STOCK_MM_TAKER_ROOM,
+                 taker_defer=True, fut_mm_pos_cap=0, fut_mm_sum_cap=0, stock_mm_stocks=None):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -2726,9 +2728,15 @@ class FVEngine:
         self.prepos_taker_min_x = float(prepos_taker_min_x)
         # stock_mm: live26 defaults; live27 = live25 behaviour (8 req/s, skew 0.02, live25 requote rule, no reserve)
         self.stock_mm_taker_room = int(stock_mm_taker_room)
+        self.taker_defer = bool(taker_defer)          # False: live25 (no taker-priority deferral)
+        # fut_mm on the ASML futures: no quote side that would take |position| above fut_mm_pos_cap per future
+        # or |sum of the futures| above fut_mm_sum_cap (0 = off); hedging is unaffected
+        self.fut_mm_pos_cap, self.fut_mm_sum_cap = int(fut_mm_pos_cap), int(fut_mm_sum_cap)
         for m in self.modules:
             if m.name == "stock_mm":
                 m.max_req_per_s, m.inv_skew, m.strict = int(stock_mm_req_per_s), float(stock_mm_skew), bool(stock_mm_strict)
+                if stock_mm_stocks is not None:
+                    m.stocks_arg = stock_mm_stocks
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         self._index_deltas = {}
         self._asml_csv, self._asml_next = None, 0
@@ -2811,7 +2819,7 @@ class FVEngine:
     # ---- bookkeeping ----
     def _setup(self, exchange):
         if not hasattr(exchange, "sim_time_ns") and any(m.name == Bot625Taker.name for m in self.modules):
-            allowed = set(Bot625Taker.STOCKS) - {"SNDK"}
+            allowed = (set(Bot625Taker.STOCKS) - {"SNDK"}) | {"AAPL"}   # AAPL: index stock like TSLA / NVDA
             if self.taker_sndk_cap is not None or self.pltr_sndk_shared_cap:
                 allowed.add("SNDK")
             if self.allow_live_sap_taker:
@@ -3553,7 +3561,7 @@ class FVEngine:
     def _defer_for_taker(self, now, need):
         """prepos / stock_mm leave the last 3 requests of the rolling second to the taker while one of its
         detections is waiting for budget (this pass, or within TAKER_STARVED_NS of it)."""
-        if not (self._taker_waiting or now < self._taker_starved_until):
+        if not self.taker_defer or not (self._taker_waiting or now < self._taker_starved_until):
             return False
         if self._used(now) + need > self.budget - 3:
             self.stats["taker_priority"]["deferred"] += 1
@@ -4534,6 +4542,24 @@ class FVEngine:
                             for d in self.defs.values()) else 3
         return 4
 
+    def _fut_mm_cap(self, exchange, inst, side):
+        """Largest fut_mm quote on an ASML future that keeps |position| <= fut_mm_pos_cap and |sum over the
+        ASML futures, incl. fut_mm's other resting quotes on this side| <= fut_mm_sum_cap; None: not capped."""
+        futs = [f for f in self.groups.get("ASML", ((), ()))[1] if not f.endswith("_DUAL")]
+        if inst not in futs:
+            return None
+        pos, sgn = self._positions(), 1 if side == "bid" else -1
+        cap = 10 ** 9
+        if self.fut_mm_pos_cap:
+            cap = self.fut_mm_pos_cap - sgn * pos.get(inst, 0)
+        if self.fut_mm_sum_cap:
+            resting = sum(o.volume for f in futs if f != inst
+                          for o in exchange.get_outstanding_orders(f).values() if o.side == side)
+            cap = min(cap, self.fut_mm_sum_cap - sgn * sum(pos.get(f, 0) for f in futs) - resting)
+        if cap < 50:
+            self.stats["fut_mm_cap"][f"{inst} {side} capped"] += 1
+        return int(max(0, cap))
+
     def _queue_quotes(self, exchange, ctx, opps, batch, inserts):
         """Decide every quote action and queue it on the batch (deletes before the inserts that
         replace them). A replacing insert is sized as if the old quote could still fill completely:
@@ -4689,6 +4715,11 @@ class FVEngine:
                             extra -= self.stock_mm_taker_room   # paired / index stocks: keep room for the taker
                         risk_size = min(risk_size, int(max(0, extra)))
                         size = min(size, risk_size)
+                    if o.module == "fut_mm" and (self.fut_mm_pos_cap or self.fut_mm_sum_cap):
+                        cap = self._fut_mm_cap(exchange, inst, side)
+                        if cap is not None:
+                            risk_size = min(risk_size, cap)
+                            size = min(size, risk_size)
                     if guarded:
                         if hasattr(o, "option_score"):
                             maker = self.option_mm

@@ -40,7 +40,9 @@ HEDGED_LINKS = {"MU": (("UBER", ("mid", 0.81)),), "PLTR": (("SNDK", ("mid", 1.09
                 "TSLA": (("OB5X_ETF", 2.2453889 * 0.0625),) + tuple((f"OB5X_2027{m}_F", 2.2453889 * 0.25)
                                                                     for m in ("03", "06", "09")),
                 "NVDA": (("OB5X_ETF", 0.9532062 * 0.0625),) + tuple((f"OB5X_2027{m}_F", 0.9532062 * 0.25)
-                                                                    for m in ("03", "06", "09"))}
+                                                                    for m in ("03", "06", "09")),
+                "AAPL": (("OB5X_ETF", 0.129 * 0.0625),) + tuple((f"OB5X_2027{m}_F", 0.129 * 0.25)
+                                                               for m in ("03", "06", "09"))}
 # OB5X futures 0.25 index units a lot (live22 TSLA notices); OB5X options (0.25 x delta) are not modelled here
 HEDGED_LIMIT, HEDGED_TARGET = 100, 90
 _OUR_ID_BASE = 10**12  # our order ids / trade ids live far away from historical ids
