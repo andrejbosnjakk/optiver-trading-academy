@@ -1,3 +1,5 @@
+FINAL BUILD (run in the 10 Dec final): live29 with AAPL removed from stock_mm_stocks (AAPL stays in taker_stocks).
+
 LIVE29 = live28 + stock_mm queue-holding mode (stock_mm_queue=true). Only stock_mm's requote decision changes;
 edge per side vs the skewed fair (fair - 0.02 * position / 95):
 1. edge < 1 tick: pull at once (a withdrawal is never rate-capped or deferred), re-quote at the target.

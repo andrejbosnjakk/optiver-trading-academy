@@ -15,7 +15,7 @@ while :; do
     --param taker_price_at_level=true \
     --param taker_order_feed=true --param prepos=true --param prepos_x=0.06 --param prepos_taker_min_x=0 \
     --param stock_mm_req_per_s=8 --param stock_mm_skew=0.02 --param stock_mm_strict=false --param stock_mm_taker_room=0 --param taker_defer=false \
-    --param fut_mm_pos_cap=55 --param fut_mm_sum_cap=150 --param stock_mm_stocks=TSLA,SAP,UBER,MU,RDDT,PLTR,SNDK,NVDA,AAPL --param stock_mm_queue=true \
+    --param fut_mm_pos_cap=55 --param fut_mm_sum_cap=150 --param stock_mm_stocks=TSLA,SAP,UBER,MU,RDDT,PLTR,SNDK,NVDA --param stock_mm_queue=true \
     --param position_limit=95 --param max_actions_per_s="$RATE" \
     --param band=40,70 --param idx_band=40,70 --param bandit=true \
     --param epoch_s=10 --param bandit_hl=6 --param log_dir=logs \
