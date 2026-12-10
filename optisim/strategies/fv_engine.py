@@ -1131,8 +1131,9 @@ class StockMM(_CompMM):
     requote_ticks = 1.0
     STOCKS = ("TSLA", "SAP", "UBER", "MU", "RDDT", "PLTR", "SNDK", "NVDA")
 
-    def __init__(self, stocks=None, floor=0.03, size=95, inv_skew=0.04, max_req_per_s=5):
+    def __init__(self, stocks=None, floor=0.03, size=95, inv_skew=0.04, max_req_per_s=5, strict=True):
         super().__init__(size, 0.0, 0.0)
+        self.strict = strict          # False: the live25 requote rule and amends (live27)
         self.stocks_arg = stocks
         self.floor0, self.inv_skew, self.max_req_per_s = floor, inv_skew, max_req_per_s
         self.last_fair = {}
@@ -1195,7 +1196,17 @@ class StockMM(_CompMM):
                 target = min(target, round_to_tick(other[0] + t, t, False))
             if opp is not None:
                 target = min(target, round_to_tick(opp[0] - t, t, False))
-        if cur is not None and abs(cur.price - target) > 1e-9:
+        if cur is not None and abs(cur.price - target) > 1e-9 and not self.strict:
+            # live25: keep until the reference moved >= 1 tick or someone is at or better than us
+            ref0 = self._set_ref.get((inst, side))
+            sgn = 1 if side == "ask" else -1
+            improved_on = other is not None and sgn * (other[0] - cur.price) < 1e-9
+            crossing = opp is not None and (cur.price <= opp[0] + 1e-9 if side == "ask" else cur.price >= opp[0] - 1e-9)
+            through = (cur.price < ref + fl - 1e-9) if side == "ask" else (cur.price > ref - fl + 1e-9)
+            if (ref0 is not None and abs(ref - ref0) < self.requote_ticks * t - 1e-9 and not improved_on
+                    and not crossing and not through):
+                return cur.price
+        elif cur is not None and abs(cur.price - target) > 1e-9:
             # requote only if the target is >= 1 tick away AND (fair moved >= floor / 2 since the last quote OR
             # we are >= 1 tick worse than the best other), or after a fill, or when forced (crossing / inside floor)
             ref0 = self._set_ref.get((inst, side))
@@ -2533,7 +2544,8 @@ class FVEngine:
                  taker_strict=False, fut_requote_ticks=None, taker_pair_cap=None, taker_pair_rank=False,
                  mid_pass_taker=False, taker_order_feed=False, group_risk=False, fut_taker_duals=False,
                  fut_taker_etf=False, select_tiers=False, requote_delete_all=False, prepos=False, prepos_x=0.07,
-                 prepos_stocks=None, prepos_cancel=0.03, prepos_trigger=0.05, prepos_taker_min_x=0.10):
+                 prepos_stocks=None, prepos_cancel=0.03, prepos_trigger=0.05, prepos_taker_min_x=0.10,
+                 stock_mm_req_per_s=5, stock_mm_skew=0.04, stock_mm_strict=True, stock_mm_taker_room=STOCK_MM_TAKER_ROOM):
         """modules: None (DEFAULT_MODULES), a comma-separated string of module names (with default
         params, e.g. "dual_arb,stock_futures" from the live runner's --param modules=...), a list of
         Module instances, or {module name: kwargs}.
@@ -2712,6 +2724,11 @@ class FVEngine:
             raise ValueError("prepos must be true or false")
         self.prepos = Preposition(prepos_x, prepos_stocks, prepos_cancel, prepos_trigger) if prepos else None
         self.prepos_taker_min_x = float(prepos_taker_min_x)
+        # stock_mm: live26 defaults; live27 = live25 behaviour (8 req/s, skew 0.02, live25 requote rule, no reserve)
+        self.stock_mm_taker_room = int(stock_mm_taker_room)
+        for m in self.modules:
+            if m.name == "stock_mm":
+                m.max_req_per_s, m.inv_skew, m.strict = int(stock_mm_req_per_s), float(stock_mm_skew), bool(stock_mm_strict)
         self._qv_edge, self._qv_req, self._qv_t = defaultdict(float), defaultdict(float), None
         self._index_deltas = {}
         self._asml_csv, self._asml_next = None, 0
@@ -4669,7 +4686,7 @@ class FVEngine:
                         extra = min(self._taker_room(inst, side, gd), self._taker_trial_room(inst, side, refresh_risk=True)
                                     + (held if inst in self._taker_risk_stocks else 0))
                         if inst in self._shared_pair or self.fair.w.get(inst):
-                            extra -= STOCK_MM_TAKER_ROOM   # paired / index stocks: keep room for the taker
+                            extra -= self.stock_mm_taker_room   # paired / index stocks: keep room for the taker
                         risk_size = min(risk_size, int(max(0, extra)))
                         size = min(size, risk_size)
                     if guarded:
@@ -4722,7 +4739,7 @@ class FVEngine:
                     if size != cur.volume:
                         if cur.volume <= risk_size and not self._routine_quote_room(now):
                             continue
-                        if (o.module == StockMM.name and size > cur.volume
+                        if (o.module == StockMM.name and self._stock_mm.strict and size > cur.volume
                                 and (inst, side) not in self._stock_mm.filled):
                             continue        # stock_mm grows a resting quote only after a fill (shrinking: forced)
                         if o.module == StockMM.name:
