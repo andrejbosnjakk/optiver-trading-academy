@@ -155,8 +155,15 @@ Python 3.11+ with `numpy`, `pandas` and `pyarrow`. Run the tests with `python -m
 
 ## Team and credits
 
-Andrej Bosnjak: engine, simulator, live tooling and analysis. Aleksej: options valuation, option quoting
-and option-aware risk (`optisim/strategies/option_valuation.py`, `optisim/experiments/options_comp4`).
+**Andrej Bosnjak** (61 of 71 commits): designed and built the project end to end.
+- **Simulator:** the order-by-order exchange simulator, including queue position, latency and exchange limits.
+- **Engine:** the trading engine with its allocator and bandit, and every module in the final build (taker, prepositioning, stock, futures and ETF market making, dual arbitrage, hedging).
+- **Live tooling:** the live runner, safety guard, launch scripts and log analytics.
+- **Research and testing:** the market-data studies behind each decision, and all live testing, including the final-day iterations from live21a to live29.
+
+**Aleksej** (GitHub: AleksejLeonG, 10 commits): options valuation, option quoting research and option-aware risk
+(`optisim/strategies/option_valuation.py`, `optisim/experiments/options_comp4`). Option quoting
+measured close to zero value against informed option takers, so it was switched off in the final build.
 
 Built during the Optiver × TU Delft Trading Academy. Not affiliated with or endorsed by Optiver. No
 course material, exchange data or credentials are included.
