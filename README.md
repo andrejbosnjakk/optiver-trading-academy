@@ -106,6 +106,39 @@ only when clearly behind) more than doubled our TSLA volume in the same busy mar
 
 ![Queue mode](docs/img/queue_mode.png)
 
+### 6. Fair value alone is not enough
+For ASML and OB5X options, we developed Black–Scholes valuation models, passive market-making
+and active option-taking strategies, with inventory-aware quoting and dynamic delta hedging.
+
+Historical order-flow analysis showed that identifying theoretical mispricing was not sufficient
+to guarantee profitable execution. Adverse selection, execution latency, hedging costs and the
+shared request budget all influenced the realised edge.
+
+We also developed option-aware portfolio risk controls that account for outstanding orders,
+hedge obligations and combined underlying exposure. Across three ten-minute simulated holdout
+rounds, these controls substantially improved portfolio performance relative to the baseline:
+
+| Metric | Baseline | Improved risk controls |
+|---|---:|---:|
+| P&L at 5 ms latency | 24,488 | 29,684 (+21.2%) |
+| P&L at 25 ms latency | 18,073 | 26,000 (+43.9%) |
+| ASML risk notices at 5 ms | 223 | 0 |
+| ASML risk notices at 25 ms | 264 | 0 |
+
+The incremental profitability of passive option quoting was sensitive to latency, adding
+approximately 651 in simulated P&L at 5 ms but reducing it by 334 at 25 ms relative to the
+risk-only configuration.
+
+Although option-aware risk controls were integrated into earlier launch configurations, the
+final build prioritised other trading strategies, leaving dedicated options trading and its
+specialised risk controls disabled. General exposure calculations retained support for index
+option positions.
+
+The valuation models, strategies, risk controls, calibration results and replay experiments
+remain available in the repository.
+
+[Detailed options calibration and replay results](optisim/experiments/options_comp4/FINAL_QUOTING.md)
+
 ### The final day, build by build
 Each build was a 15–30 minute live test, judged module by module. The exchange reset at 11:17 brought
 a busier, more competitive market, so only runs on the same side of the line compare directly.
@@ -155,15 +188,18 @@ Python 3.11+ with `numpy`, `pandas` and `pyarrow`. Run the tests with `python -m
 
 ## Team and credits
 
-**Andrej Bosnjak** (61 of 71 commits): designed and built the project end to end.
-- **Simulator:** the order-by-order exchange simulator, including queue position, latency and exchange limits.
-- **Engine:** the trading engine with its allocator and bandit, and every module in the final build (taker, prepositioning, stock, futures and ETF market making, dual arbitrage, hedging).
-- **Live tooling:** the live runner, safety guard, launch scripts and log analytics.
-- **Research and testing:** the market-data studies behind each decision, and all live testing, including the final-day iterations from live21a to live29.
+**Andrej Bosnjak ([@andrejbosnjakk](https://github.com/andrejbosnjakk))** — Core trading engine, exchange simulation and live execution infrastructure.
+- **Simulator:** The order-by-order exchange simulator, including queue position, latency and exchange limits.
+- **Engine:** The trading engine with its allocator and bandit, and every module in the final build (taker, prepositioning, stock, futures and ETF market making, dual arbitrage, hedging).
+- **Live tooling:** The live runner, safety guard, launch scripts and log analytics.
+- **Research and testing:** Market-data studies supporting the final-build strategies and live testing, including the final-day iterations from live21a to live29.
 
-**Aleksej** (GitHub: AleksejLeonG, 10 commits): options valuation, option quoting research and option-aware risk
-(`optisim/strategies/option_valuation.py`, `optisim/experiments/options_comp4`). Option quoting
-measured close to zero value against informed option takers, so it was switched off in the final build.
+**Aleksej Leon Gajica ([@AleksejLeonG](https://github.com/AleksejLeonG))** — Options strategy development, quantitative research and portfolio risk management.
+- **Options valuation:** Implemented Black–Scholes pricing and Greeks for stock and index options using live market data.
+- **Strategy development:** Developed passive market-making and active mispricing strategies, including inventory-aware quoting and dynamic delta hedging.
+- **Risk management:** Developed option-aware portfolio exposure controls accounting for outstanding orders, hedge obligations and combined underlying exposure.
+- **Quantitative research and testing:** Analysed order flow, adverse selection, execution latency and profitability through historical market replays, strategy calibration and automated tests. In simulated holdout tests, the risk controls improved portfolio P&L by 21–44% while eliminating ASML risk-limit notices.
+- **Strategy evaluation:** Assessed the viability of options trading under shared execution and request constraints, informing final strategy selection.
 
 Built during the Optiver × TU Delft Trading Academy. Not affiliated with or endorsed by Optiver. No
 course material, exchange data or credentials are included.
